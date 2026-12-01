@@ -99,7 +99,7 @@ function isSameLocalDay(dateValue, ymdString) {
   if (!dateValue || !ymdString) return false;
   const d = new Date(dateValue);
   if (isNaN(d.getTime())) return false;
-  return toYMD(d) === ymdString;
+  return getLibraryDateKey(d) === ymdString;
 }
 
 function normalizeCheckInStatus(value) {
@@ -172,6 +172,13 @@ function cloneReservation(bk) {
 }
 
 async function getLibCalToken() {
+  if (libCalTokenCache && Date.now() < libCalTokenCache.expiresAt) return libCalTokenCache.token;
+  if (libCalTokenPending) return libCalTokenPending;
+  libCalTokenPending = requestLibCalToken().finally(() => { libCalTokenPending = null; });
+  return libCalTokenPending;
+}
+
+async function requestLibCalToken() {
   const { CLIENT_ID_PHYSICAL, CLIENT_SECRET_PHYSICAL } = process.env;
 
   if (!CLIENT_ID_PHYSICAL || !CLIENT_SECRET_PHYSICAL) {
@@ -189,6 +196,7 @@ async function getLibCalToken() {
     method: "POST",
     headers: { "Content-Type": "application/x-www-form-urlencoded" },
     body: body.toString(),
+    timeout: LIBCAL_TIMEOUT_MS,
   });
 
   if (!resp.ok) {
@@ -197,6 +205,11 @@ async function getLibCalToken() {
   }
 
   const data = await resp.json();
+  if (!data.access_token) throw new Error("LibCal returned no access token");
+  const expires = Number(data.expires_in);
+  if (Number.isFinite(expires) && expires > 60) {
+    libCalTokenCache = { token: data.access_token, expiresAt: Date.now() + (expires - 60) * 1000 };
+  }
   return data.access_token;
 }
 
@@ -228,6 +241,7 @@ async function libCalPost(endpoint, params = {}) {
   }
 
   if (!resp.ok) {
+    if (resp.status === 401) libCalTokenCache = null;
     throw new Error(
       `${resp.status} ${resp.statusText} - ${
         typeof data === "string" ? data : JSON.stringify(data)
@@ -251,15 +265,254 @@ async function getBookingsUpdates({ lid, sinceIso, token }) {
       Authorization: `Bearer ${token}`,
       Accept: "application/json",
     },
+    timeout: LIBCAL_TIMEOUT_MS,
   });
 
   if (!resp.ok) {
+    if (resp.status === 401) libCalTokenCache = null;
     const t = await resp.text();
     throw new Error(`Booking updates error: ${resp.status} ${resp.statusText} - ${t}`);
   }
 
   const data = await resp.json();
-  return Array.isArray(data) ? data : [];
+  if (!Array.isArray(data)) throw new Error("Unexpected booking updates response");
+  return data;
+}
+
+// Demand-driven, shared reservation snapshots. No background polling when
+// no staff dashboards are open; only this Render process holds booking data.
+const LIBCAL_TIMEOUT_MS = 12000;
+const RESERVATION_POLL_MS = 5000;
+const FULL_SYNC_MS = 60000;
+const UPDATE_OVERLAP_MS = 15000;
+const FULL_UPDATE_OVERLAP_MS = 120000;
+const RANGE_IDLE_MS = 120000;
+const MAX_CACHED_RANGES = 16;
+const reservationRanges = new Map();
+let libCalTokenCache = null;
+let libCalTokenPending = null;
+
+async function fetchFullReservations({ lid, cid, startDate, rangeDays, token }) {
+    const headers = { Authorization: `Bearer ${token}` };
+
+    // Full reconciliation preserves the original filters and form fields.
+    const [items, bookings] = await Promise.all([
+      (async () => {
+        const items = [];
+        let pageIndex = 0;
+
+        while (true) {
+          const itemsParams = new URLSearchParams({
+            category_id: String(cid),
+            visibility: "admin_only",
+            page_size: "100",
+            page_index: String(pageIndex),
+          });
+
+          const itemsUrl = `https://greenburghlibrary.libcal.com/1.1/space/items/${lid}?${itemsParams.toString()}`;
+          const itemsResp = await fetch(itemsUrl, { headers, timeout: LIBCAL_TIMEOUT_MS });
+
+          if (!itemsResp.ok) {
+            if (itemsResp.status === 401) libCalTokenCache = null;
+            const t = await itemsResp.text();
+            throw new Error(`Items error: ${itemsResp.status} ${itemsResp.statusText} - ${t}`);
+          }
+
+          const chunk = await itemsResp.json();
+          if (!Array.isArray(chunk)) throw new Error("Unexpected items response");
+          items.push(...chunk);
+
+          if (!Array.isArray(chunk) || chunk.length < 100) break;
+          pageIndex++;
+          if (pageIndex > 20) throw new Error("Items pagination limit reached");
+        }
+        return items;
+      })(),
+      (async () => {
+        const bookings = [];
+        let page = 1;
+
+        while (true) {
+          const bookParams = new URLSearchParams({
+            lid: String(lid),
+            cid: String(cid),
+            date: toYMD(startDate),
+            days: String(rangeDays - 1),
+            limit: "500",
+            page: String(page),
+            include_cancel: "0",
+            include_denied: "0",
+            include_tentative: "0",
+            include_remote: "0",
+            check_in_status: "1",
+            form_answers: "1",
+          });
+
+          const bookingsUrl = `https://greenburghlibrary.libcal.com/1.1/space/bookings?${bookParams.toString()}`;
+          const bookingsResp = await fetch(bookingsUrl, { headers, timeout: LIBCAL_TIMEOUT_MS });
+
+          if (!bookingsResp.ok) {
+            if (bookingsResp.status === 401) libCalTokenCache = null;
+            const t = await bookingsResp.text();
+            throw new Error(`Bookings error: ${bookingsResp.status} ${bookingsResp.statusText} - ${t}`);
+          }
+
+          const chunk = await bookingsResp.json();
+          if (!Array.isArray(chunk)) throw new Error("Unexpected bookings response");
+          bookings.push(...chunk);
+
+          if (!Array.isArray(chunk) || chunk.length < 500) break;
+          page++;
+          if (page > 20) throw new Error("Bookings pagination limit reached");
+        }
+        return bookings;
+      })(),
+    ]);
+
+    return { items, bookings };
+}
+
+function inReservationRange(b, scope, itemIds) {
+  if (!b || !itemIds.has(String(b.eid))) return false;
+  const start = parseIsoSafe(b.fromDate);
+  const end = parseIsoSafe(b.toDate);
+  if (!start || !end || end <= start) return false;
+  return getLibraryDateKey(start) <= scope.endKey &&
+    getLibraryDateKey(new Date(end.getTime() - 1)) >= scope.startKey;
+}
+
+// Updates can be partial. Merge only supplied fields and preserve richer
+// booking details. Never introduce an unknown booking without confirmed
+// status, valid dates, and a pod in the configured category/date range.
+function applyBookingUpdates(bookings, updates, scope, items) {
+  const itemIds = new Set(items.map(it => String(it.id)));
+  const byId = new Map(bookings.filter(b => b && b.bookId).map(b => [String(b.bookId), b]));
+  const withoutId = bookings.filter(b => b && !b.bookId);
+  let needsFull = false;
+  for (const u of updates) {
+    if (!u || !u.bookId) continue;
+    const key = String(u.bookId);
+    const prior = byId.get(key);
+    if (!prior && u.eid != null && !itemIds.has(String(u.eid))) continue;
+    if (!prior && u.fromDate && u.toDate && u.eid != null &&
+        !inReservationRange(u, scope, itemIds)) continue;
+    const status = String(u.status ?? prior?.status ?? "").trim().toLowerCase();
+    if (status && status !== "confirmed") {
+      byId.delete(key);
+      continue;
+    }
+    if (!prior) needsFull = true; // Hydrate new bookings with form answers/code.
+    const merged = { ...prior };
+    for (const [field, value] of Object.entries(u)) {
+      if (value === undefined || value === null) continue;
+      // Partial updates sometimes omit optional private fields. Do not erase
+      // a known patron or check-in code with an empty placeholder.
+      if (value === "" && prior?.[field] && !["status", "check_in_status"].includes(field)) continue;
+      merged[field] = value;
+    }
+    if (status !== "confirmed" || !inReservationRange(merged, scope, itemIds)) {
+      byId.delete(key);
+      continue;
+    }
+    // An early update may lack private form fields. Show its occupied time,
+    // then let the full endpoint supply the remaining information.
+    byId.set(key, merged);
+  }
+  return { bookings: [...byId.values(), ...withoutId], needsFull };
+}
+
+function getRangeState(scope) {
+  const now = Date.now();
+  for (const [key, state] of reservationRanges) {
+    if (!state.pending && now - state.lastAccess > RANGE_IDLE_MS) reservationRanges.delete(key);
+  }
+  const key = `${scope.lid}:${scope.cid}:${scope.startKey}:${scope.endKey}`;
+  let state = reservationRanges.get(key);
+  if (!state) {
+    if (reservationRanges.size >= MAX_CACHED_RANGES) {
+      const oldest = [...reservationRanges.entries()].filter(([, v]) => !v.pending)
+        .sort((a, b) => a[1].lastAccess - b[1].lastAccess)[0];
+      if (oldest) reservationRanges.delete(oldest[0]);
+      else throw new Error("Too many reservation ranges refreshing; retry shortly");
+    }
+    state = { snapshot: null, pending: null, generation: 0, lastAccess: now };
+    reservationRanges.set(key, state);
+  }
+  state.lastAccess = now;
+  return state;
+}
+
+async function synchronizeReservations(scope, previous, force) {
+  const startedAt = Date.now();
+  const token = await getLibCalToken();
+  const full = force || !previous || startedAt - previous.fullAt >= FULL_SYNC_MS || previous.needsFull;
+  // Advance from the START of a successful request, not its finish; overlap
+  // accommodates changes arriving during the previous request and clock skew.
+  const since = previous ? Math.max(startedAt - 86340000, Math.min(previous.cursor - UPDATE_OVERLAP_MS,
+    startedAt - (full ? FULL_UPDATE_OVERLAP_MS : UPDATE_OVERLAP_MS))) : startedAt - 86340000;
+  let base, updates, fullAt = previous?.fullAt || 0;
+  if (full) {
+    const results = await Promise.allSettled([
+      fetchFullReservations({ ...scope, token }),
+      getBookingsUpdates({ lid: scope.lid, sinceIso: new Date(since).toISOString(), token }),
+    ]);
+    if (results[0].status !== "fulfilled") throw results[0].reason;
+    base = results[0].value;
+    fullAt = startedAt;
+    if (results[1].status !== "fulfilled") {
+      // Full bookings are still usable. Retry the delta on the next poll;
+      // do not advance the cursor past an unsuccessful updates request.
+      console.warn("Booking updates unavailable during full synchronization");
+      return { ...base, fullAt, cursor: previous?.cursor || since,
+        completedAt: Date.now(), needsFull: false };
+    }
+    updates = results[1].value;
+  } else {
+    base = previous;
+    try {
+      updates = await getBookingsUpdates({ lid: scope.lid, sinceIso: new Date(since).toISOString(), token });
+    } catch (error) {
+      // If incremental retrieval is unavailable, fall back to a full read.
+      console.warn("Booking updates unavailable; using full synchronization");
+      base = await fetchFullReservations({ ...scope, token });
+      return { ...base, fullAt: startedAt, cursor: previous.cursor,
+        completedAt: Date.now(), needsFull: false };
+    }
+  }
+  let merged = applyBookingUpdates(base.bookings, updates, scope, base.items);
+  if (!full && merged.needsFull) {
+    base = await fetchFullReservations({ ...scope, token });
+    fullAt = startedAt;
+    merged = applyBookingUpdates(base.bookings, updates, scope, base.items);
+  }
+  return { items: base.items, bookings: merged.bookings, fullAt,
+    cursor: startedAt, completedAt: Date.now(), needsFull: merged.needsFull };
+}
+
+async function getReservationSnapshot(scope, force) {
+  const state = getRangeState(scope);
+  if (!force) {
+    if (state.pending) return state.pending;
+    if (state.snapshot && Date.now() - state.snapshot.completedAt < RESERVATION_POLL_MS) return state.snapshot;
+  }
+  // Manual refresh supersedes a background request. Multiple simultaneous
+  // manual clicks within a short window share the newly started request.
+  if (force && state.pending && state.forceStartedAt && Date.now() - state.forceStartedAt < 500) return state.pending;
+  const generation = ++state.generation;
+  state.forceStartedAt = force ? Date.now() : 0;
+  const pending = synchronizeReservations(scope, state.snapshot, force).then(snapshot => {
+    if (state.generation === generation) {
+      state.snapshot = snapshot;
+      return snapshot;
+    }
+    if (state.pending) return state.pending;
+    if (state.snapshot?.completedAt) return state.snapshot;
+    return getReservationSnapshot(scope, false);
+  }).finally(() => {
+    if (state.generation === generation) state.pending = null;
+  });
+  state.pending = pending;
+  return pending;
 }
 
 /* ============================
@@ -293,8 +546,8 @@ app.get("/api/pods-status", async (req, res) => {
     }
 
     const today = new Date();
-    const defaultStart = toYMD(today);
-    const defaultEnd = toYMD(today);
+    const defaultStart = getLibraryDateKey(today);
+    const defaultEnd = defaultStart;
 
     const startRaw = req.query.start || defaultStart;
     const endRaw = req.query.end || defaultEnd;
@@ -316,113 +569,18 @@ app.get("/api/pods-status", async (req, res) => {
       });
     }
 
-    const token = await getLibCalToken();
-    const headers = { Authorization: `Bearer ${token}` };
-
-    // Items and bookings are independent. Fetch both concurrently with the
-    // same fresh token; retain pagination and the subsequent updates overlay.
-    const [items, bookings] = await Promise.all([
-      (async () => {
-        const items = [];
-        let pageIndex = 0;
-
-        while (true) {
-          const itemsParams = new URLSearchParams({
-            category_id: String(cid),
-            visibility: "admin_only",
-            page_size: "100",
-            page_index: String(pageIndex),
-          });
-
-          const itemsUrl = `https://greenburghlibrary.libcal.com/1.1/space/items/${lid}?${itemsParams.toString()}`;
-          const itemsResp = await fetch(itemsUrl, { headers });
-
-          if (!itemsResp.ok) {
-            const t = await itemsResp.text();
-            throw new Error(`Items error: ${itemsResp.status} ${itemsResp.statusText} - ${t}`);
-          }
-
-          const chunk = await itemsResp.json();
-          if (Array.isArray(chunk)) items.push(...chunk);
-
-          if (!Array.isArray(chunk) || chunk.length < 100) break;
-          pageIndex++;
-          if (pageIndex > 20) break;
-        }
-        return items;
-      })(),
-      (async () => {
-        const bookings = [];
-        let page = 1;
-
-        while (true) {
-          const bookParams = new URLSearchParams({
-            lid: String(lid),
-            cid: String(cid),
-            date: toYMD(startDate),
-            days: String(rangeDays - 1),
-            limit: "500",
-            page: String(page),
-            include_cancel: "0",
-            include_denied: "0",
-            include_tentative: "0",
-            include_remote: "0",
-            check_in_status: "1",
-            form_answers: "1",
-          });
-
-          const bookingsUrl = `https://greenburghlibrary.libcal.com/1.1/space/bookings?${bookParams.toString()}`;
-          const bookingsResp = await fetch(bookingsUrl, { headers });
-
-          if (!bookingsResp.ok) {
-            const t = await bookingsResp.text();
-            throw new Error(`Bookings error: ${bookingsResp.status} ${bookingsResp.statusText} - ${t}`);
-          }
-
-          const chunk = await bookingsResp.json();
-          if (Array.isArray(chunk)) bookings.push(...chunk);
-
-          if (!Array.isArray(chunk) || chunk.length < 500) break;
-          page++;
-          if (page > 20) break;
-        }
-        return bookings;
-      })(),
-    ]);
-
-    // Overlay freshest check-in/out states from the updates endpoint
-    try {
-      const sinceIso = new Date(Date.now() - 24 * 60 * 60 * 1000 + 60 * 1000).toISOString();
-      const updates = await getBookingsUpdates({ lid, sinceIso, token });
-      const updatesByBookId = new Map();
-
-      for (const u of updates) {
-        if (!u || !u.bookId) continue;
-        updatesByBookId.set(String(u.bookId), u);
-      }
-
-      for (const b of bookings) {
-        const match = updatesByBookId.get(String(b.bookId || ""));
-        if (!match) continue;
-
-        if (match.check_in_status !== undefined) {
-          b.check_in_status = match.check_in_status;
-        }
-        if (match.status !== undefined) {
-          b.status = match.status;
-        }
-      }
-    } catch (updatesError) {
-      console.warn("Booking updates overlay failed:", updatesError.message);
-    }
+    const scope = { lid, cid, startDate, rangeDays, startKey: toYMD(startDate), endKey: toYMD(endDate) };
+    const snapshot = await getReservationSnapshot(scope, req.query.force === "1");
+    const { items, bookings } = snapshot;
 
     const now = new Date();
-    const todayYmd = toYMD(now);
+    const todayYmd = getLibraryDateKey(now);
 
     const byEid = new Map();
+    const itemIds = new Set(items.map(it => String(it.id)));
 
     for (const b of bookings) {
-      if (!b) continue;
+      if (!inReservationRange(b, scope, itemIds)) continue;
       if (String(b.status || "").toLowerCase() !== "confirmed") continue;
 
       const eid = b.eid != null ? Number(b.eid) : null;
@@ -503,7 +661,7 @@ app.get("/api/pods-status", async (req, res) => {
 
     res.json({
       range: { start: toYMD(startDate), end: toYMD(endDate), days: rangeDays },
-      now: now.toISOString(),
+      now: snapshot.completedAt ? new Date(snapshot.completedAt).toISOString() : now.toISOString(),
       count: results.length,
       results,
     });
@@ -556,6 +714,13 @@ app.post("/api/reservation-action", async (req, res) => {
       code: checkInCode,
     });
 
+    for (const state of reservationRanges.values()) {
+      if (state.snapshot) state.snapshot = { ...state.snapshot, completedAt: 0, needsFull: true };
+      // Do not allow a pre-action read to overwrite the invalidation.
+      state.generation++;
+      state.pending = null;
+      state.forceStartedAt = 0;
+    }
     res.json({
       ok: true,
       action,
