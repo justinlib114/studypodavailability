@@ -5,12 +5,10 @@ let countdownTimer = null;
 // Poll for new LibCal bookings 20 seconds after each completed request.
 // Keeping the timer completion-based prevents automatic requests overlapping.
 const RESERVATION_REFRESH_MS = 20_000;
-const CHIME_HISTORY_REFRESH_MS = 60_000;
 let reservationRefreshInProgress = false;
 let reservationRefreshQueued = false;
 let hasLoadedReservations = false;
 let cachedChimeHistory = null;
-let chimeHistoryLoadedAt = 0;
 let chimeHistoryInFlight = null;
 
 function ymdToday() {
@@ -549,21 +547,15 @@ async function refreshPodAlertHistory(force = false) {
   // A history snapshot from yesterday must not appear in today's dashboard.
   if (cachedChimeHistory && cachedChimeHistory.date !== ymdToday()) {
     cachedChimeHistory = null;
-    chimeHistoryLoadedAt = 0;
   }
 
   if (cachedChimeHistory) renderPodAlertHistory(cachedChimeHistory);
 
-  // Reservation updates every 20 seconds; don't also query Google Sheets
-  // every 20 seconds. Keep the existing ~1-minute history update cadence.
-  if (!force && cachedChimeHistory &&
-      Date.now() - chimeHistoryLoadedAt < CHIME_HISTORY_REFRESH_MS) {
-    return;
-  }
-
-  if (chimeHistoryInFlight) {
+  // The history endpoint now reads Render memory only. Refresh with each
+  // reservation update and immediately after a chime is sent.
+  // If a read started before a chime was sent, force a fresh read afterward.
+  while (chimeHistoryInFlight) {
     if (!force) return chimeHistoryInFlight;
-    // A newly sent chime requires a fresh read after any earlier read ends.
     await chimeHistoryInFlight;
   }
 
@@ -577,10 +569,9 @@ async function refreshPodAlertHistory(force = false) {
       if (!data.ok) throw new Error("Alert history unavailable");
 
       cachedChimeHistory = data;
-      chimeHistoryLoadedAt = Date.now();
       renderPodAlertHistory(data);
     } catch (error) {
-      // An occasional Sheets error must not affect LibCal reservations.
+      // A history request error must not affect LibCal reservations.
       console.warn("Overtime chime history unavailable:", error.message);
       if (!cachedChimeHistory) {
         document.querySelectorAll(".pod-alert-history summary").forEach((summary) => {
@@ -746,7 +737,7 @@ async function loadData() {
               class="pod-alert-history"
               data-eid="${escapeHtml(p.eid || "")}" 
               ${expandedHistories.has(String(p.eid)) ? "open" : ""}>
-              <summary>Sent today: …</summary>
+              <summary title="Counts reset at midnight New York time or when the server restarts.">Sent today: …</summary>
               <ol class="pod-alert-history-list">
                 <li>Loading history…</li>
               </ol>
@@ -761,8 +752,8 @@ async function loadData() {
     wireOvertimeAlertButtons();
     renderCountdown();
 
-    // Load chime history independently; Google Sheets must not delay the
-    // next reservation refresh. Chime errors are handled inside this function.
+    // Refresh the lightweight in-memory history independently of bookings.
+    // Chime errors are handled inside this function.
     void refreshPodAlertHistory();
 
     countdownTimer = setInterval(renderCountdown, 30000);
