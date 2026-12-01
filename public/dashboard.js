@@ -2,11 +2,12 @@ let incidentPods = [];
 let autoRefreshTimer = null;
 let countdownTimer = null;
 
-// Poll for new LibCal bookings 20 seconds after each completed request.
-// Keeping the timer completion-based prevents automatic requests overlapping.
-const RESERVATION_REFRESH_MS = 20_000;
-let reservationRefreshInProgress = false;
-let reservationRefreshQueued = false;
+// Staff browsers share the server's five-second reservation snapshot.
+const RESERVATION_REFRESH_MS = 5_000;
+const RESERVATION_REQUEST_TIMEOUT_MS = 30_000;
+let reservationRequest = null;
+let reservationActionPending = false;
+let lastReservationSignature = null;
 let hasLoadedReservations = false;
 let cachedChimeHistory = null;
 let chimeHistoryInFlight = null;
@@ -409,13 +410,14 @@ function clearMessage() {
 }
 
 function setBusyState(isBusy) {
+  reservationActionPending = isBusy;
   document.querySelectorAll(".action-btn").forEach((btn) => {
-    btn.dataset.wasDisabled = btn.disabled ? "true" : "false";
-
     if (isBusy) {
+      btn.dataset.wasDisabled = btn.disabled ? "true" : "false";
       btn.disabled = true;
-    } else {
+    } else if (btn.dataset.wasDisabled !== undefined) {
       btn.disabled = btn.dataset.wasDisabled === "true";
+      delete btn.dataset.wasDisabled;
     }
   });
 
@@ -465,6 +467,13 @@ async function handleReservationAction(container, action) {
     }
 
     setBusyState(true);
+    if (reservationRequest) {
+      reservationRequest.controller.abort();
+      reservationRequest = null;
+      const refreshBtn = document.getElementById("refresh");
+      if (refreshBtn) { refreshBtn.textContent = "Refresh"; refreshBtn.removeAttribute("aria-busy"); }
+    }
+    if (autoRefreshTimer) clearTimeout(autoRefreshTimer);
     showMessage(`${action === "checkin" ? "Checking in" : "Checking out"} ${payload.patron || "reservation"}...`, "info");
 
     const result = await postReservationAction(payload);
@@ -472,13 +481,13 @@ async function handleReservationAction(container, action) {
     alert(result.message || "Action completed.");
     showMessage(result.message || "Action completed.", "success");
 
-    setTimeout(() => {
-      loadData();
-    }, 1200);
+    setBusyState(false);
+    void loadData(true);
   } catch (e) {
     showMessage(e.message || "Action failed.", "error");
     alert(e.message || "Action failed.");
     setBusyState(false);
+    autoRefreshTimer = setTimeout(loadData, RESERVATION_REFRESH_MS);
   }
 }
 
@@ -650,13 +659,25 @@ function wireOvertimeAlertButtons() {
   });
 }
 
-async function loadData() {
-  if (reservationRefreshInProgress) {
-    // Honor a manual Refresh click made while an earlier API call is running.
-    reservationRefreshQueued = true;
-    return;
+async function loadData(force = false) {
+  if (reservationActionPending) return;
+  if (reservationRequest) {
+    if (!force) return;
+    // A manual click starts a new request now, just like a fresh page load.
+    reservationRequest.controller.abort();
   }
-  reservationRefreshInProgress = true;
+  const controller = new AbortController();
+  const request = { controller, timedOut: false };
+  reservationRequest = request;
+  const timeout = setTimeout(() => {
+    request.timedOut = true;
+    controller.abort();
+  }, RESERVATION_REQUEST_TIMEOUT_MS);
+  const refreshBtn = document.getElementById("refresh");
+  if (force && refreshBtn) {
+    refreshBtn.textContent = "Refreshing…";
+    refreshBtn.setAttribute("aria-busy", "true");
+  }
 
   const tbody = document.getElementById("rows");
   const meta = document.getElementById("meta");
@@ -674,26 +695,22 @@ async function loadData() {
   );
 
   // Keep the previous reservation data visible during background polling.
-  // Otherwise the entire table would flash "Loading" every 20 seconds.
+  // Otherwise the entire table would flash "Loading" every five seconds.
   if (!hasLoadedReservations) {
     tbody.innerHTML = `<tr><td colspan="6" class="muted">Loading…</td></tr>`;
   }
 
-  clearMessage();
+  if (force || !hasLoadedReservations) clearMessage();
 
   if (autoRefreshTimer) {
     clearTimeout(autoRefreshTimer);
     autoRefreshTimer = null;
   }
 
-  if (countdownTimer) {
-    clearInterval(countdownTimer);
-    countdownTimer = null;
-  }
-
   try {
-    const url = `/api/pods-status?start=${encodeURIComponent(start)}&end=${encodeURIComponent(end)}&_ts=${Date.now()}`;
+    const url = `/api/pods-status?start=${encodeURIComponent(start)}&end=${encodeURIComponent(end)}&force=${force ? 1 : 0}&_ts=${Date.now()}`;
     const r = await fetch(url, {
+      signal: controller.signal,
       cache: "no-store",
       headers: {
         "Cache-Control": "no-cache",
@@ -706,11 +723,25 @@ async function loadData() {
     }
 
     const data = await r.json();
+    if (reservationRequest !== request) return;
+    if (controller.signal.aborted) throw new Error("Request aborted");
+    if (document.getElementById("message")?.textContent.startsWith("Reservation refresh failed.")) clearMessage();
     incidentPods = Array.isArray(data.results) ? data.results : [];
     const updated = new Date(data.now).toLocaleString();
 
     meta.textContent = `Range: ${data.range.start} → ${data.range.end} (${data.range.days} day${data.range.days === 1 ? "" : "s"}) | Updated: ${updated}`;
     hasLoadedReservations = true;
+    // Avoid replacing focused controls, chime history and countdown elements
+    // every five seconds if the actual reservations have not changed.
+    const signature = JSON.stringify([data.range, data.results]);
+    if (signature === lastReservationSignature) {
+      renderCountdown();
+      void refreshPodAlertHistory();
+      return;
+    }
+    lastReservationSignature = signature;
+    if (countdownTimer) clearInterval(countdownTimer);
+    countdownTimer = null;
 
     if (!data.results || !data.results.length) {
       tbody.innerHTML = `<tr><td colspan="6" class="muted">No pods returned.</td></tr>`;
@@ -758,30 +789,30 @@ async function loadData() {
 
     countdownTimer = setInterval(renderCountdown, 30000);
   } catch (e) {
+    if (reservationRequest !== request) return;
+    const message = request.timedOut ? "LibCal request timed out. Please retry." : e.message;
     if (hasLoadedReservations) {
-      // Preserve last-known bookings and their previous Updated timestamp.
-      showMessage(`Reservation refresh failed. Showing last retrieved data: ${e.message}`, "error");
+      showMessage(`Reservation refresh failed. Showing last retrieved data: ${message}`, "error");
     } else {
       meta.textContent = "—";
-      tbody.innerHTML = `<tr><td colspan="6" class="error">${escapeHtml(e.message)}</td></tr>`;
+      tbody.innerHTML = `<tr><td colspan="6" class="error">${escapeHtml(message)}</td></tr>`;
     }
   } finally {
-    reservationRefreshInProgress = false;
-    setBusyState(false);
-
-    // Manual requests made mid-refresh run immediately afterward. Otherwise
-    // the next automatic API call begins 20 seconds after completion.
-    if (reservationRefreshQueued) {
-      reservationRefreshQueued = false;
-      autoRefreshTimer = setTimeout(loadData, 0);
-    } else {
-      autoRefreshTimer = setTimeout(loadData, RESERVATION_REFRESH_MS);
+    clearTimeout(timeout);
+    // A superseded response must not alter the new request's UI or timer.
+    if (reservationRequest === request) {
+      reservationRequest = null;
+      if (refreshBtn) {
+        refreshBtn.textContent = "Refresh";
+        refreshBtn.removeAttribute("aria-busy");
+      }
+      if (!reservationActionPending) autoRefreshTimer = setTimeout(loadData, RESERVATION_REFRESH_MS);
     }
   }
 }
 
-document.getElementById("refresh").addEventListener("click", loadData);
-window.addEventListener("DOMContentLoaded", loadData);
+document.getElementById("refresh").addEventListener("click", () => loadData(true));
+window.addEventListener("DOMContentLoaded", () => loadData(true));
 
 (() => {
   const today = ymdToday();
