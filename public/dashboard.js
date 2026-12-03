@@ -478,16 +478,17 @@ async function handleReservationAction(container, action) {
 
     const result = await postReservationAction(payload);
 
-    alert(result.message || "Action completed.");
-    showMessage(result.message || "Action completed.", "success");
-
     setBusyState(false);
     void loadData(true);
+    showMessage(result.message || "Action completed.", "success");
+    // A confirmed prior action is informational, not a new action or an error.
+    if (!result.alreadyCompleted) alert(result.message || "Action completed.");
   } catch (e) {
+    setBusyState(false);
+    // Reconcile the displayed state even when the action fails.
+    void loadData(true);
     showMessage(e.message || "Action failed.", "error");
     alert(e.message || "Action failed.");
-    setBusyState(false);
-    autoRefreshTimer = setTimeout(loadData, RESERVATION_REFRESH_MS);
   }
 }
 
