@@ -103,7 +103,7 @@ function isSameLocalDay(dateValue, ymdString) {
 }
 
 function normalizeCheckInStatus(value) {
-  const v = String(value || "").trim().toLowerCase();
+  const v = String(value || "").trim().toLowerCase().replace(/[_-]+/g, " ").trim();
 
   if (!v || v === "-" || v === "none" || v === "null") return "Not Checked In";
   if (v === "in" || v === "checked in") return "Checked In";
@@ -242,40 +242,15 @@ async function libCalPost(endpoint, params = {}) {
 
   if (!resp.ok) {
     if (resp.status === 401) libCalTokenCache = null;
-    throw new Error(
+    const error = new Error(
       `${resp.status} ${resp.statusText} - ${
         typeof data === "string" ? data : JSON.stringify(data)
       }`
     );
+    error.httpStatus = resp.status;
+    throw error;
   }
 
-  return data;
-}
-
-async function getBookingsUpdates({ lid, sinceIso, token }) {
-
-  const params = new URLSearchParams({
-    date: sinceIso,
-    lid: String(lid),
-  });
-
-  const url = `https://greenburghlibrary.libcal.com/1.1/space/bookings/updates?${params.toString()}`;
-  const resp = await fetch(url, {
-    headers: {
-      Authorization: `Bearer ${token}`,
-      Accept: "application/json",
-    },
-    timeout: LIBCAL_TIMEOUT_MS,
-  });
-
-  if (!resp.ok) {
-    if (resp.status === 401) libCalTokenCache = null;
-    const t = await resp.text();
-    throw new Error(`Booking updates error: ${resp.status} ${resp.statusText} - ${t}`);
-  }
-
-  const data = await resp.json();
-  if (!Array.isArray(data)) throw new Error("Unexpected booking updates response");
   return data;
 }
 
@@ -283,9 +258,6 @@ async function getBookingsUpdates({ lid, sinceIso, token }) {
 // no staff dashboards are open; only this Render process holds booking data.
 const LIBCAL_TIMEOUT_MS = 12000;
 const RESERVATION_POLL_MS = 5000;
-const FULL_SYNC_MS = 60000;
-const UPDATE_OVERLAP_MS = 15000;
-const FULL_UPDATE_OVERLAP_MS = 120000;
 const RANGE_IDLE_MS = 120000;
 const MAX_CACHED_RANGES = 16;
 const reservationRanges = new Map();
@@ -381,44 +353,41 @@ function inReservationRange(b, scope, itemIds) {
     getLibraryDateKey(new Date(end.getTime() - 1)) >= scope.startKey;
 }
 
-// Updates can be partial. Merge only supplied fields and preserve richer
-// booking details. Never introduce an unknown booking without confirmed
-// status, valid dates, and a pod in the configured category/date range.
-function applyBookingUpdates(bookings, updates, scope, items) {
-  const itemIds = new Set(items.map(it => String(it.id)));
-  const byId = new Map(bookings.filter(b => b && b.bookId).map(b => [String(b.bookId), b]));
-  const withoutId = bookings.filter(b => b && !b.bookId);
-  let needsFull = false;
-  for (const u of updates) {
-    if (!u || !u.bookId) continue;
-    const key = String(u.bookId);
-    const prior = byId.get(key);
-    if (!prior && u.eid != null && !itemIds.has(String(u.eid))) continue;
-    if (!prior && u.fromDate && u.toDate && u.eid != null &&
-        !inReservationRange(u, scope, itemIds)) continue;
-    const status = String(u.status ?? prior?.status ?? "").trim().toLowerCase();
-    if (status && status !== "confirmed") {
-      byId.delete(key);
-      continue;
-    }
-    if (!prior) needsFull = true; // Hydrate new bookings with form answers/code.
-    const merged = { ...prior };
-    for (const [field, value] of Object.entries(u)) {
-      if (value === undefined || value === null) continue;
-      // Partial updates sometimes omit optional private fields. Do not erase
-      // a known patron or check-in code with an empty placeholder.
-      if (value === "" && prior?.[field] && !["status", "check_in_status"].includes(field)) continue;
-      merged[field] = value;
-    }
-    if (status !== "confirmed" || !inReservationRange(merged, scope, itemIds)) {
-      byId.delete(key);
-      continue;
-    }
-    // An early update may lack private form fields. Show its occupied time,
-    // then let the full endpoint supply the remaining information.
-    byId.set(key, merged);
+// A successful action (or LibCal's explicit already-in/out response) can
+// precede propagation to its read endpoint. Temporarily retain that confirmed
+// state until the full read agrees. Never turn an observed checkout into a check-in.
+const confirmedActions = new Map();
+const ACTION_CONFIRMATION_MS = 30000;
+function applyConfirmedActions(bookings) {
+  const now = Date.now();
+  for (const [id, confirmation] of confirmedActions) {
+    if (confirmation.expiresAt <= now) confirmedActions.delete(id);
   }
-  return { bookings: [...byId.values(), ...withoutId], needsFull };
+  return bookings.map(b => {
+    const id = String(b.bookId || "");
+    const confirmation = confirmedActions.get(id);
+    if (!confirmation) return b;
+    const actual = normalizeCheckInStatus(b.check_in_status);
+    if (actual === confirmation.status || actual === "Checked Out") {
+      confirmedActions.delete(id);
+      return b;
+    }
+    return { ...b, check_in_status: confirmation.status };
+  });
+}
+
+function confirmReservationAction(bookId, action) {
+  confirmedActions.set(bookId, {
+    status: action === "checkin" ? "Checked In" : "Checked Out",
+    expiresAt: Date.now() + ACTION_CONFIRMATION_MS,
+  });
+  for (const state of reservationRanges.values()) {
+    state.snapshot = null;
+    // Do not let any read started before the action repopulate the cache.
+    state.generation++;
+    state.pending = null;
+    state.forceStartedAt = 0;
+  }
 }
 
 function getRangeState(scope) {
@@ -442,51 +411,13 @@ function getRangeState(scope) {
   return state;
 }
 
-async function synchronizeReservations(scope, previous, force) {
-  const startedAt = Date.now();
+// Status hotfix: use the full bookings endpoint with check_in_status=1 as
+// the authoritative source. Do not replay potentially stale incremental rows
+// over a fresh booking until the live updates schema/order is verified.
+async function synchronizeReservations(scope) {
   const token = await getLibCalToken();
-  const full = force || !previous || startedAt - previous.fullAt >= FULL_SYNC_MS || previous.needsFull;
-  // Advance from the START of a successful request, not its finish; overlap
-  // accommodates changes arriving during the previous request and clock skew.
-  const since = previous ? Math.max(startedAt - 86340000, Math.min(previous.cursor - UPDATE_OVERLAP_MS,
-    startedAt - (full ? FULL_UPDATE_OVERLAP_MS : UPDATE_OVERLAP_MS))) : startedAt - 86340000;
-  let base, updates, fullAt = previous?.fullAt || 0;
-  if (full) {
-    const results = await Promise.allSettled([
-      fetchFullReservations({ ...scope, token }),
-      getBookingsUpdates({ lid: scope.lid, sinceIso: new Date(since).toISOString(), token }),
-    ]);
-    if (results[0].status !== "fulfilled") throw results[0].reason;
-    base = results[0].value;
-    fullAt = startedAt;
-    if (results[1].status !== "fulfilled") {
-      // Full bookings are still usable. Retry the delta on the next poll;
-      // do not advance the cursor past an unsuccessful updates request.
-      console.warn("Booking updates unavailable during full synchronization");
-      return { ...base, fullAt, cursor: previous?.cursor || since,
-        completedAt: Date.now(), needsFull: false };
-    }
-    updates = results[1].value;
-  } else {
-    base = previous;
-    try {
-      updates = await getBookingsUpdates({ lid: scope.lid, sinceIso: new Date(since).toISOString(), token });
-    } catch (error) {
-      // If incremental retrieval is unavailable, fall back to a full read.
-      console.warn("Booking updates unavailable; using full synchronization");
-      base = await fetchFullReservations({ ...scope, token });
-      return { ...base, fullAt: startedAt, cursor: previous.cursor,
-        completedAt: Date.now(), needsFull: false };
-    }
-  }
-  let merged = applyBookingUpdates(base.bookings, updates, scope, base.items);
-  if (!full && merged.needsFull) {
-    base = await fetchFullReservations({ ...scope, token });
-    fullAt = startedAt;
-    merged = applyBookingUpdates(base.bookings, updates, scope, base.items);
-  }
-  return { items: base.items, bookings: merged.bookings, fullAt,
-    cursor: startedAt, completedAt: Date.now(), needsFull: merged.needsFull };
+  const base = await fetchFullReservations({ ...scope, token });
+  return { ...base, completedAt: Date.now() };
 }
 
 async function getReservationSnapshot(scope, force) {
@@ -500,10 +431,10 @@ async function getReservationSnapshot(scope, force) {
   if (force && state.pending && state.forceStartedAt && Date.now() - state.forceStartedAt < 500) return state.pending;
   const generation = ++state.generation;
   state.forceStartedAt = force ? Date.now() : 0;
-  const pending = synchronizeReservations(scope, state.snapshot, force).then(snapshot => {
+  const pending = synchronizeReservations(scope).then(snapshot => {
     if (state.generation === generation) {
-      state.snapshot = snapshot;
-      return snapshot;
+      state.snapshot = { ...snapshot, bookings: applyConfirmedActions(snapshot.bookings) };
+      return state.snapshot;
     }
     if (state.pending) return state.pending;
     if (state.snapshot?.completedAt) return state.snapshot;
@@ -637,16 +568,21 @@ app.get("/api/pods-status", async (req, res) => {
             active = bk;
           }
 
-          if (!next && startMs > nowMs) {
-            next = bk;
-          }
-
           if (endedOrFormer && isSameLocalDay(bk.end, todayYmd)) {
             if (!last || endMs > last.end.getTime()) {
               last = bk;
             }
           }
         }
+
+        // A checked-in reservation can begin a little early. Promote it only
+        // when there is no current non-checked-out reservation, and only today.
+        if (!active) {
+          active = list.find(bk => bk.checkInStatus === "Checked In" &&
+            bk.start > now && bk.end > now && isSameLocalDay(bk.start, todayYmd)) || null;
+        }
+        next = list.find(bk => bk !== active && bk.start > now &&
+          bk.checkInStatus !== "Checked Out") || null;
 
         return {
           eid,
@@ -709,22 +645,28 @@ app.post("/api/reservation-action", async (req, res) => {
       timeRange,
     });
 
-    const result = await libCalPost(endpoint, {
-      id: bookId,
-      code: checkInCode,
-    });
-
-    for (const state of reservationRanges.values()) {
-      if (state.snapshot) state.snapshot = { ...state.snapshot, completedAt: 0, needsFull: true };
-      // Do not allow a pre-action read to overwrite the invalidation.
-      state.generation++;
-      state.pending = null;
-      state.forceStartedAt = 0;
+    let result;
+    let alreadyCompleted = false;
+    try {
+      result = await libCalPost(endpoint, { id: bookId, code: checkInCode });
+    } catch (error) {
+      // Only the explicit LibCal 400 already-in/out response is a confirmed
+      // state, not a successful new action. Other failures remain failures.
+      const expected = action === "checkin" ? /\bthis booking has already been checked in\b/i
+        : /\bthis booking has already been checked out\b/i;
+      if (error.httpStatus !== 400 || !expected.test(error.message)) throw error;
+      alreadyCompleted = true;
+      result = null;
+      console.log("RESERVATION ACTION ALREADY COMPLETED", { action, bookId });
     }
+    confirmReservationAction(bookId, action);
     res.json({
       ok: true,
       action,
-      message: `${action === "checkin" ? "Checked in" : "Checked out"} ${patron || "patron"}${podName ? ` (${podName})` : ""}${timeRange ? ` for ${timeRange}` : ""}.`,
+      alreadyCompleted,
+      message: alreadyCompleted
+        ? `LibCal confirms this reservation is already ${action === "checkin" ? "checked in" : "checked out"}. Status refreshed.`
+        : `${action === "checkin" ? "Checked in" : "Checked out"} ${patron || "patron"}${podName ? ` (${podName})` : ""}${timeRange ? ` for ${timeRange}` : ""}.`,
       result,
     });
   } catch (e) {
