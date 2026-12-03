@@ -37,6 +37,14 @@ const POD_ALERT_TTL_MS = 60 * 1000;
 // In-memory records reset if Render restarts or redeploys the service.
 const podAlertHistory = new Map();
 const LIBRARY_TIME_ZONE = "America/New_York";
+// External history is stored in a private Google Sheet by the existing
+// signed Google Apps Script service. The in-memory map is a fallback only.
+const CHIME_HISTORY_NAMESPACE = String(
+  process.env.POD_CHIME_HISTORY_NAMESPACE || "production"
+).trim();
+let chimeSheetCache = { date: "", timestamp: 0, rows: [] };
+let chimeSheetInFlight = null;
+
 function getLibraryDateKey(date = new Date()) {
   const parts = new Intl.DateTimeFormat("en-US", {
     timeZone: LIBRARY_TIME_ZONE,
@@ -54,13 +62,102 @@ function pruneOldPodAlertHistory(today) {
   }
 }
 
-// Return only the current Render process's daily history. No external I/O.
-function buildChimeHistoryResponse(today) {
-  const pods = {};
+/* ============================
+   Persistent chime history via Google Apps Script + Sheets
+   Uses the existing POD_INCIDENT_SCRIPT_URL and shared HMAC secret.
+   No patron or reservation data is transmitted.
+============================ */
+async function signedChimeHistoryRequest(payload) {
+  const crypto = require("node:crypto");
+  const config = incidentMailerConfig();
+  const payloadString = JSON.stringify({
+    ...payload,
+    namespace: CHIME_HISTORY_NAMESPACE,
+    issuedAt: Date.now(),
+  });
+  const signature = crypto.createHmac("sha256", config.secret)
+    .update(payloadString, "utf8").digest("hex");
+  const controller = new AbortController();
+  const timeout = setTimeout(() => controller.abort(), 15000);
+  try {
+    const response = await fetch(config.url, {
+      method: "POST",
+      headers: { "Content-Type": "text/plain; charset=utf-8" },
+      body: JSON.stringify({ payload: payloadString, signature }),
+      redirect: "follow",
+      signal: controller.signal,
+    });
+    if (!response.ok) throw new Error(`Chime history service HTTP ${response.status}`);
+    const value = await response.json();
+    if (!value || value.ok !== true || value.action !== payload.action) {
+      throw new Error("Chime history service did not confirm the request");
+    }
+    return value;
+  } finally {
+    clearTimeout(timeout);
+  }
+}
+
+async function saveChimeToSheet(alert, sentBy) {
+  const date = getLibraryDateKey(new Date(alert.createdAt));
+  const result = await signedChimeHistoryRequest({
+    action: "chime-write",
+    date,
+    eid: alert.eid,
+    id: alert.id,
+    createdAt: alert.createdAt,
+    sentBy,
+  });
+  if (result.id !== alert.id) throw new Error("Chime save acknowledgment mismatched");
+  // Invalidate cached cloud history after successful write.
+  chimeSheetCache.timestamp = 0;
+  return true;
+}
+
+async function getChimesFromSheet(date) {
+  const ageMs = Date.now() - chimeSheetCache.timestamp;
+  if (chimeSheetCache.date === date && ageMs < 20000) {
+    return chimeSheetCache.rows;
+  }
+  if (!chimeSheetInFlight) {
+    chimeSheetInFlight = signedChimeHistoryRequest({
+      action: "chime-read",
+      date,
+    }).then((result) => {
+      if (!Array.isArray(result.rows)) throw new Error("Invalid chime history rows");
+      const rows = result.rows.filter((row) =>
+        row && /^\d+$/.test(String(row.eid || "")) &&
+        typeof row.id === "string" && typeof row.createdAt === "string" &&
+        Number.isFinite(Date.parse(row.createdAt))
+      );
+      chimeSheetCache = { date, timestamp: Date.now(), rows };
+      return rows;
+    }).finally(() => { chimeSheetInFlight = null; });
+  }
+  return chimeSheetInFlight;
+}
+
+function buildChimeHistoryResponse(today, sheetRows) {
+  const byPod = new Map();
+  function insert(eid, item) {
+    if (!byPod.has(eid)) byPod.set(eid, new Map());
+    const map = byPod.get(eid);
+    // Deduplicate across Render's memory and the Google Sheet.
+    map.set(String(item.id), String(item.createdAt));
+  }
   for (const [eid, record] of podAlertHistory.entries()) {
-    if (record.date !== today) continue;
-    const times = record.alerts.map((item) => item.createdAt)
-      .sort((a, b) => Date.parse(b) - Date.parse(a));
+    if (record.date === today) {
+      for (const item of record.alerts) insert(eid, item);
+    }
+  }
+  for (const row of sheetRows) {
+    if (getLibraryDateKey(new Date(row.createdAt)) === today) {
+      insert(String(row.eid), row);
+    }
+  }
+  const pods = {};
+  for (const [eid, entries] of byPod.entries()) {
+    const times = [...entries.values()].sort((a, b) => Date.parse(b) - Date.parse(a));
     pods[eid] = { count: times.length, sentAt: times };
   }
   return { ok: true, date: today, timeZone: LIBRARY_TIME_ZONE, pods };
@@ -99,11 +196,11 @@ function isSameLocalDay(dateValue, ymdString) {
   if (!dateValue || !ymdString) return false;
   const d = new Date(dateValue);
   if (isNaN(d.getTime())) return false;
-  return getLibraryDateKey(d) === ymdString;
+  return toYMD(d) === ymdString;
 }
 
 function normalizeCheckInStatus(value) {
-  const v = String(value || "").trim().toLowerCase().replace(/[_-]+/g, " ").trim();
+  const v = String(value || "").trim().toLowerCase();
 
   if (!v || v === "-" || v === "none" || v === "null") return "Not Checked In";
   if (v === "in" || v === "checked in") return "Checked In";
@@ -172,13 +269,6 @@ function cloneReservation(bk) {
 }
 
 async function getLibCalToken() {
-  if (libCalTokenCache && Date.now() < libCalTokenCache.expiresAt) return libCalTokenCache.token;
-  if (libCalTokenPending) return libCalTokenPending;
-  libCalTokenPending = requestLibCalToken().finally(() => { libCalTokenPending = null; });
-  return libCalTokenPending;
-}
-
-async function requestLibCalToken() {
   const { CLIENT_ID_PHYSICAL, CLIENT_SECRET_PHYSICAL } = process.env;
 
   if (!CLIENT_ID_PHYSICAL || !CLIENT_SECRET_PHYSICAL) {
@@ -196,7 +286,6 @@ async function requestLibCalToken() {
     method: "POST",
     headers: { "Content-Type": "application/x-www-form-urlencoded" },
     body: body.toString(),
-    timeout: LIBCAL_TIMEOUT_MS,
   });
 
   if (!resp.ok) {
@@ -205,11 +294,6 @@ async function requestLibCalToken() {
   }
 
   const data = await resp.json();
-  if (!data.access_token) throw new Error("LibCal returned no access token");
-  const expires = Number(data.expires_in);
-  if (Number.isFinite(expires) && expires > 60) {
-    libCalTokenCache = { token: data.access_token, expiresAt: Date.now() + (expires - 60) * 1000 };
-  }
   return data.access_token;
 }
 
@@ -241,209 +325,39 @@ async function libCalPost(endpoint, params = {}) {
   }
 
   if (!resp.ok) {
-    if (resp.status === 401) libCalTokenCache = null;
-    const error = new Error(
+    throw new Error(
       `${resp.status} ${resp.statusText} - ${
         typeof data === "string" ? data : JSON.stringify(data)
       }`
     );
-    error.httpStatus = resp.status;
-    throw error;
   }
 
   return data;
 }
 
-// Demand-driven, shared reservation snapshots. No background polling when
-// no staff dashboards are open; only this Render process holds booking data.
-const LIBCAL_TIMEOUT_MS = 12000;
-const RESERVATION_POLL_MS = 5000;
-const RANGE_IDLE_MS = 120000;
-const MAX_CACHED_RANGES = 16;
-const reservationRanges = new Map();
-let libCalTokenCache = null;
-let libCalTokenPending = null;
-
-async function fetchFullReservations({ lid, cid, startDate, rangeDays, token }) {
-    const headers = { Authorization: `Bearer ${token}` };
-
-    // Full reconciliation preserves the original filters and form fields.
-    const [items, bookings] = await Promise.all([
-      (async () => {
-        const items = [];
-        let pageIndex = 0;
-
-        while (true) {
-          const itemsParams = new URLSearchParams({
-            category_id: String(cid),
-            visibility: "admin_only",
-            page_size: "100",
-            page_index: String(pageIndex),
-          });
-
-          const itemsUrl = `https://greenburghlibrary.libcal.com/1.1/space/items/${lid}?${itemsParams.toString()}`;
-          const itemsResp = await fetch(itemsUrl, { headers, timeout: LIBCAL_TIMEOUT_MS });
-
-          if (!itemsResp.ok) {
-            if (itemsResp.status === 401) libCalTokenCache = null;
-            const t = await itemsResp.text();
-            throw new Error(`Items error: ${itemsResp.status} ${itemsResp.statusText} - ${t}`);
-          }
-
-          const chunk = await itemsResp.json();
-          if (!Array.isArray(chunk)) throw new Error("Unexpected items response");
-          items.push(...chunk);
-
-          if (!Array.isArray(chunk) || chunk.length < 100) break;
-          pageIndex++;
-          if (pageIndex > 20) throw new Error("Items pagination limit reached");
-        }
-        return items;
-      })(),
-      (async () => {
-        const bookings = [];
-        let page = 1;
-
-        while (true) {
-          const bookParams = new URLSearchParams({
-            lid: String(lid),
-            cid: String(cid),
-            date: toYMD(startDate),
-            days: String(rangeDays - 1),
-            limit: "500",
-            page: String(page),
-            include_cancel: "0",
-            include_denied: "0",
-            include_tentative: "0",
-            include_remote: "0",
-            check_in_status: "1",
-            form_answers: "1",
-          });
-
-          const bookingsUrl = `https://greenburghlibrary.libcal.com/1.1/space/bookings?${bookParams.toString()}`;
-          const bookingsResp = await fetch(bookingsUrl, { headers, timeout: LIBCAL_TIMEOUT_MS });
-
-          if (!bookingsResp.ok) {
-            if (bookingsResp.status === 401) libCalTokenCache = null;
-            const t = await bookingsResp.text();
-            throw new Error(`Bookings error: ${bookingsResp.status} ${bookingsResp.statusText} - ${t}`);
-          }
-
-          const chunk = await bookingsResp.json();
-          if (!Array.isArray(chunk)) throw new Error("Unexpected bookings response");
-          bookings.push(...chunk);
-
-          if (!Array.isArray(chunk) || chunk.length < 500) break;
-          page++;
-          if (page > 20) throw new Error("Bookings pagination limit reached");
-        }
-        return bookings;
-      })(),
-    ]);
-
-    return { items, bookings };
-}
-
-function inReservationRange(b, scope, itemIds) {
-  if (!b || !itemIds.has(String(b.eid))) return false;
-  const start = parseIsoSafe(b.fromDate);
-  const end = parseIsoSafe(b.toDate);
-  if (!start || !end || end <= start) return false;
-  return getLibraryDateKey(start) <= scope.endKey &&
-    getLibraryDateKey(new Date(end.getTime() - 1)) >= scope.startKey;
-}
-
-// A successful action (or LibCal's explicit already-in/out response) can
-// precede propagation to its read endpoint. Temporarily retain that confirmed
-// state until the full read agrees. Never turn an observed checkout into a check-in.
-const confirmedActions = new Map();
-const ACTION_CONFIRMATION_MS = 30000;
-function applyConfirmedActions(bookings) {
-  const now = Date.now();
-  for (const [id, confirmation] of confirmedActions) {
-    if (confirmation.expiresAt <= now) confirmedActions.delete(id);
-  }
-  return bookings.map(b => {
-    const id = String(b.bookId || "");
-    const confirmation = confirmedActions.get(id);
-    if (!confirmation) return b;
-    const actual = normalizeCheckInStatus(b.check_in_status);
-    if (actual === confirmation.status || actual === "Checked Out") {
-      confirmedActions.delete(id);
-      return b;
-    }
-    return { ...b, check_in_status: confirmation.status };
-  });
-}
-
-function confirmReservationAction(bookId, action) {
-  confirmedActions.set(bookId, {
-    status: action === "checkin" ? "Checked In" : "Checked Out",
-    expiresAt: Date.now() + ACTION_CONFIRMATION_MS,
-  });
-  for (const state of reservationRanges.values()) {
-    state.snapshot = null;
-    // Do not let any read started before the action repopulate the cache.
-    state.generation++;
-    state.pending = null;
-    state.forceStartedAt = 0;
-  }
-}
-
-function getRangeState(scope) {
-  const now = Date.now();
-  for (const [key, state] of reservationRanges) {
-    if (!state.pending && now - state.lastAccess > RANGE_IDLE_MS) reservationRanges.delete(key);
-  }
-  const key = `${scope.lid}:${scope.cid}:${scope.startKey}:${scope.endKey}`;
-  let state = reservationRanges.get(key);
-  if (!state) {
-    if (reservationRanges.size >= MAX_CACHED_RANGES) {
-      const oldest = [...reservationRanges.entries()].filter(([, v]) => !v.pending)
-        .sort((a, b) => a[1].lastAccess - b[1].lastAccess)[0];
-      if (oldest) reservationRanges.delete(oldest[0]);
-      else throw new Error("Too many reservation ranges refreshing; retry shortly");
-    }
-    state = { snapshot: null, pending: null, generation: 0, lastAccess: now };
-    reservationRanges.set(key, state);
-  }
-  state.lastAccess = now;
-  return state;
-}
-
-// Status hotfix: use the full bookings endpoint with check_in_status=1 as
-// the authoritative source. Do not replay potentially stale incremental rows
-// over a fresh booking until the live updates schema/order is verified.
-async function synchronizeReservations(scope) {
+async function getBookingsUpdates({ lid, sinceIso }) {
   const token = await getLibCalToken();
-  const base = await fetchFullReservations({ ...scope, token });
-  return { ...base, completedAt: Date.now() };
-}
 
-async function getReservationSnapshot(scope, force) {
-  const state = getRangeState(scope);
-  if (!force) {
-    if (state.pending) return state.pending;
-    if (state.snapshot && Date.now() - state.snapshot.completedAt < RESERVATION_POLL_MS) return state.snapshot;
-  }
-  // Manual refresh supersedes a background request. Multiple simultaneous
-  // manual clicks within a short window share the newly started request.
-  if (force && state.pending && state.forceStartedAt && Date.now() - state.forceStartedAt < 500) return state.pending;
-  const generation = ++state.generation;
-  state.forceStartedAt = force ? Date.now() : 0;
-  const pending = synchronizeReservations(scope).then(snapshot => {
-    if (state.generation === generation) {
-      state.snapshot = { ...snapshot, bookings: applyConfirmedActions(snapshot.bookings) };
-      return state.snapshot;
-    }
-    if (state.pending) return state.pending;
-    if (state.snapshot?.completedAt) return state.snapshot;
-    return getReservationSnapshot(scope, false);
-  }).finally(() => {
-    if (state.generation === generation) state.pending = null;
+  const params = new URLSearchParams({
+    date: sinceIso,
+    lid: String(lid),
   });
-  state.pending = pending;
-  return pending;
+
+  const url = `https://greenburghlibrary.libcal.com/1.1/space/bookings/updates?${params.toString()}`;
+  const resp = await fetch(url, {
+    headers: {
+      Authorization: `Bearer ${token}`,
+      Accept: "application/json",
+    },
+  });
+
+  if (!resp.ok) {
+    const t = await resp.text();
+    throw new Error(`Booking updates error: ${resp.status} ${resp.statusText} - ${t}`);
+  }
+
+  const data = await resp.json();
+  return Array.isArray(data) ? data : [];
 }
 
 /* ============================
@@ -477,8 +391,8 @@ app.get("/api/pods-status", async (req, res) => {
     }
 
     const today = new Date();
-    const defaultStart = getLibraryDateKey(today);
-    const defaultEnd = defaultStart;
+    const defaultStart = toYMD(today);
+    const defaultEnd = toYMD(today);
 
     const startRaw = req.query.start || defaultStart;
     const endRaw = req.query.end || defaultEnd;
@@ -500,18 +414,104 @@ app.get("/api/pods-status", async (req, res) => {
       });
     }
 
-    const scope = { lid, cid, startDate, rangeDays, startKey: toYMD(startDate), endKey: toYMD(endDate) };
-    const snapshot = await getReservationSnapshot(scope, req.query.force === "1");
-    const { items, bookings } = snapshot;
+    const token = await getLibCalToken();
+    const headers = { Authorization: `Bearer ${token}` };
+
+    const items = [];
+    let pageIndex = 0;
+
+    while (true) {
+      const itemsParams = new URLSearchParams({
+        category_id: String(cid),
+        visibility: "admin_only",
+        page_size: "100",
+        page_index: String(pageIndex),
+      });
+
+      const itemsUrl = `https://greenburghlibrary.libcal.com/1.1/space/items/${lid}?${itemsParams.toString()}`;
+      const itemsResp = await fetch(itemsUrl, { headers });
+
+      if (!itemsResp.ok) {
+        const t = await itemsResp.text();
+        throw new Error(`Items error: ${itemsResp.status} ${itemsResp.statusText} - ${t}`);
+      }
+
+      const chunk = await itemsResp.json();
+      if (Array.isArray(chunk)) items.push(...chunk);
+
+      if (!Array.isArray(chunk) || chunk.length < 100) break;
+      pageIndex++;
+      if (pageIndex > 20) break;
+    }
+
+    const bookings = [];
+    let page = 1;
+
+    while (true) {
+      const bookParams = new URLSearchParams({
+        lid: String(lid),
+        cid: String(cid),
+        date: toYMD(startDate),
+        days: String(rangeDays - 1),
+        limit: "500",
+        page: String(page),
+        include_cancel: "0",
+        include_denied: "0",
+        include_tentative: "0",
+        include_remote: "0",
+        check_in_status: "1",
+        form_answers: "1",
+      });
+
+      const bookingsUrl = `https://greenburghlibrary.libcal.com/1.1/space/bookings?${bookParams.toString()}`;
+      const bookingsResp = await fetch(bookingsUrl, { headers });
+
+      if (!bookingsResp.ok) {
+        const t = await bookingsResp.text();
+        throw new Error(`Bookings error: ${bookingsResp.status} ${bookingsResp.statusText} - ${t}`);
+      }
+
+      const chunk = await bookingsResp.json();
+      if (Array.isArray(chunk)) bookings.push(...chunk);
+
+      if (!Array.isArray(chunk) || chunk.length < 500) break;
+      page++;
+      if (page > 20) break;
+    }
+
+    // Overlay freshest check-in/out states from the updates endpoint
+    try {
+      const sinceIso = new Date(Date.now() - 24 * 60 * 60 * 1000 + 60 * 1000).toISOString();
+      const updates = await getBookingsUpdates({ lid, sinceIso });
+      const updatesByBookId = new Map();
+
+      for (const u of updates) {
+        if (!u || !u.bookId) continue;
+        updatesByBookId.set(String(u.bookId), u);
+      }
+
+      for (const b of bookings) {
+        const match = updatesByBookId.get(String(b.bookId || ""));
+        if (!match) continue;
+
+        if (match.check_in_status !== undefined) {
+          b.check_in_status = match.check_in_status;
+        }
+        if (match.status !== undefined) {
+          b.status = match.status;
+        }
+      }
+    } catch (updatesError) {
+      console.warn("Booking updates overlay failed:", updatesError.message);
+    }
 
     const now = new Date();
-    const todayYmd = getLibraryDateKey(now);
+    const todayYmd = toYMD(now);
 
     const byEid = new Map();
-    const itemIds = new Set(items.map(it => String(it.id)));
 
     for (const b of bookings) {
-      if (!inReservationRange(b, scope, itemIds)) continue;
+      if (!b) continue;
       if (String(b.status || "").toLowerCase() !== "confirmed") continue;
 
       const eid = b.eid != null ? Number(b.eid) : null;
@@ -568,21 +568,16 @@ app.get("/api/pods-status", async (req, res) => {
             active = bk;
           }
 
+          if (!next && startMs > nowMs) {
+            next = bk;
+          }
+
           if (endedOrFormer && isSameLocalDay(bk.end, todayYmd)) {
             if (!last || endMs > last.end.getTime()) {
               last = bk;
             }
           }
         }
-
-        // A checked-in reservation can begin a little early. Promote it only
-        // when there is no current non-checked-out reservation, and only today.
-        if (!active) {
-          active = list.find(bk => bk.checkInStatus === "Checked In" &&
-            bk.start > now && bk.end > now && isSameLocalDay(bk.start, todayYmd)) || null;
-        }
-        next = list.find(bk => bk !== active && bk.start > now &&
-          bk.checkInStatus !== "Checked Out") || null;
 
         return {
           eid,
@@ -597,7 +592,7 @@ app.get("/api/pods-status", async (req, res) => {
 
     res.json({
       range: { start: toYMD(startDate), end: toYMD(endDate), days: rangeDays },
-      now: snapshot.completedAt ? new Date(snapshot.completedAt).toISOString() : now.toISOString(),
+      now: now.toISOString(),
       count: results.length,
       results,
     });
@@ -645,28 +640,15 @@ app.post("/api/reservation-action", async (req, res) => {
       timeRange,
     });
 
-    let result;
-    let alreadyCompleted = false;
-    try {
-      result = await libCalPost(endpoint, { id: bookId, code: checkInCode });
-    } catch (error) {
-      // Only the explicit LibCal 400 already-in/out response is a confirmed
-      // state, not a successful new action. Other failures remain failures.
-      const expected = action === "checkin" ? /\bthis booking has already been checked in\b/i
-        : /\bthis booking has already been checked out\b/i;
-      if (error.httpStatus !== 400 || !expected.test(error.message)) throw error;
-      alreadyCompleted = true;
-      result = null;
-      console.log("RESERVATION ACTION ALREADY COMPLETED", { action, bookId });
-    }
-    confirmReservationAction(bookId, action);
+    const result = await libCalPost(endpoint, {
+      id: bookId,
+      code: checkInCode,
+    });
+
     res.json({
       ok: true,
       action,
-      alreadyCompleted,
-      message: alreadyCompleted
-        ? `LibCal confirms this reservation is already ${action === "checkin" ? "checked in" : "checked out"}. Status refreshed.`
-        : `${action === "checkin" ? "Checked in" : "Checked out"} ${patron || "patron"}${podName ? ` (${podName})` : ""}${timeRange ? ` for ${timeRange}` : ""}.`,
+      message: `${action === "checkin" ? "Checked in" : "Checked out"} ${patron || "patron"}${podName ? ` (${podName})` : ""}${timeRange ? ` for ${timeRange}` : ""}.`,
       result,
     });
   } catch (e) {
@@ -683,7 +665,7 @@ app.post("/api/reservation-action", async (req, res) => {
 /* ============================
    API: manual pod overtime alert
 ============================ */
-app.post("/api/pod-alert", (req, res) => {
+app.post("/api/pod-alert", async (req, res) => {
   try {
     const eid = String(req.body.eid || "").trim();
     const podName = String(req.body.podName || "").trim();
@@ -720,10 +702,24 @@ app.post("/api/pod-alert", (req, res) => {
     const sentBy = req.session?.user?.email || "unknown";
     console.log("POD OVERTIME ALERT", { ...alert, sentBy });
 
+    // Tablet delivery is already queued before this storage call.
+    // A temporary Sheets outage must not stop the chime itself.
+    let historySaved = false;
+    try {
+      historySaved = await saveChimeToSheet(alert, sentBy);
+    } catch (error) {
+      console.error("POD CHIME HISTORY SAVE FAILED", {
+        eid,
+        id: alert.id,
+        error: error.name || "Error",
+      });
+    }
+
     res.set("Cache-Control", "no-store");
     res.json({
       ok: true,
       alert,
+      historySaved,
     });
   } catch (e) {
     console.error("Pod overtime alert error:", e);
@@ -738,13 +734,22 @@ app.post("/api/pod-alert", (req, res) => {
 // Staff-only, read-only counts and timestamps for the current library day.
 // This route deliberately does not match the unauthenticated tablet polling
 // exception in staff-auth.js, so it still requires a staff Google login.
-app.get("/api/pod-alert-history", (req, res) => {
+app.get("/api/pod-alert-history", async (req, res) => {
   const today = getLibraryDateKey();
   pruneOldPodAlertHistory(today);
+  let rows = [];
+  let historySource = "google-sheets";
+  try {
+    rows = await getChimesFromSheet(today);
+  } catch (error) {
+    historySource = "memory-fallback";
+    console.error("POD CHIME HISTORY LOAD FAILED", error.name || "Error");
+  }
+
   res.set("Cache-Control", "no-store");
   res.json({
-    ...buildChimeHistoryResponse(today),
-    historySource: "memory",
+    ...buildChimeHistoryResponse(today, rows),
+    historySource,
   });
 });
 
