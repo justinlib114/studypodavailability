@@ -95,7 +95,7 @@ function renderCountdown() {
 function normalizeStatus(status) {
   const s = String(status || "").trim().toLowerCase();
 
-  if (!s || s === "-" || s === "not checked in") return "not_checked_in";
+  if (s === "-" || s === "not checked in") return "not_checked_in";
   if (s === "in" || s === "checked in") return "checked_in";
   if (s === "out" || s === "checked out") return "checked_out";
 
@@ -109,7 +109,7 @@ function renderCheckStatusText(reservation) {
 
   if (normalized === "checked_in") return "Checked In";
   if (normalized === "checked_out") return "Checked Out";
-  return "Not Checked In";
+  return normalized === "not_checked_in" ? "Not Checked In" : "Status Unknown";
 }
 
 function renderCheckStatusClass(reservation) {
@@ -119,7 +119,7 @@ function renderCheckStatusClass(reservation) {
 
   if (normalized === "checked_in") return "check-in";
   if (normalized === "checked_out") return "check-out";
-  return "check-none";
+  return normalized === "not_checked_in" ? "check-none" : "muted";
 }
 
 function renderStatusCell(p) {
@@ -154,7 +154,7 @@ function getButtonState(reservation) {
     };
   }
 
-  if (normalized === "checked_out") {
+  if (normalized === "checked_out" || normalized === "unknown") {
     return {
       canCheckIn: false,
       canCheckOut: false,
@@ -730,7 +730,7 @@ async function loadData(force = false) {
     incidentPods = Array.isArray(data.results) ? data.results : [];
     const updated = new Date(data.now).toLocaleString();
 
-    meta.textContent = `Range: ${data.range.start} → ${data.range.end} (${data.range.days} day${data.range.days === 1 ? "" : "s"}) | Updated: ${updated}`;
+    meta.textContent = `Range: ${data.range.start} → ${data.range.end} (${data.range.days} day${data.range.days === 1 ? "" : "s"}) | Updated: ${updated}${data.statusWarning ? " | LibCal status updates unavailable — verify uncertain statuses in LibCal" : ""}`;
     hasLoadedReservations = true;
     // Avoid replacing focused controls, chime history and countdown elements
     // every five seconds if the actual reservations have not changed.
