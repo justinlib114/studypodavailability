@@ -103,13 +103,22 @@ function isSameLocalDay(dateValue, ymdString) {
 }
 
 function normalizeCheckInStatus(value) {
-  const v = String(value || "").trim().toLowerCase().replace(/[_-]+/g, " ").trim();
-
-  if (!v || v === "-" || v === "none" || v === "null") return "Not Checked In";
+  // Distinguish omitted/unrecognized API data from a known empty status.
+  if (value === undefined || (value !== null && typeof value !== "string")) return "Status Unknown";
+  const raw = String(value ?? "").trim().toLowerCase();
+  if (!raw || raw === "-" || raw === "none" || raw === "null") return "Not Checked In";
+  const v = raw.replace(/[_-]+/g, " ").replace(/\s+/g, " ").trim();
+  if (v === "not checked in") return "Not Checked In";
   if (v === "in" || v === "checked in") return "Checked In";
   if (v === "out" || v === "checked out") return "Checked Out";
+  return "Status Unknown";
+}
 
-  return "Not Checked In";
+// A normal booking lifecycle is not checked in -> checked in -> checked out.
+// Reconcile evidence within this read only, not a persistent status history.
+const CHECK_STATUS_RANK = { "Status Unknown": -1, "Not Checked In": 0, "Checked In": 1, "Checked Out": 2 };
+function strongestCheckStatus(a, b) {
+  return CHECK_STATUS_RANK[b] > CHECK_STATUS_RANK[a] ? b : a;
 }
 
 function extractPatronName(b) {
@@ -162,7 +171,7 @@ function cloneReservation(bk) {
     account: bk.account || "",
     fromDate: bk.fromDate,
     toDate: bk.toDate,
-    checkInStatus: bk.checkInStatus || "Not Checked In",
+    checkInStatus: bk.checkInStatus || "Status Unknown",
     status: bk.status || "",
     bookId: bk.bookId || "",
     numericId: bk.numericId || "",
@@ -265,7 +274,7 @@ let libCalTokenCache = null;
 let libCalTokenPending = null;
 
 async function fetchFullReservations({ lid, cid, startDate, rangeDays, token }) {
-    const headers = { Authorization: `Bearer ${token}` };
+    const headers = { Authorization: `Bearer ${token}`, Accept: "application/json", "Cache-Control": "no-cache, no-store", Pragma: "no-cache" };
 
     // Full reconciliation preserves the original filters and form fields.
     const [items, bookings] = await Promise.all([
@@ -368,11 +377,8 @@ function applyConfirmedActions(bookings) {
     const confirmation = confirmedActions.get(id);
     if (!confirmation) return b;
     const actual = normalizeCheckInStatus(b.check_in_status);
-    if (actual === confirmation.status || actual === "Checked Out") {
-      confirmedActions.delete(id);
-      return b;
-    }
-    return { ...b, check_in_status: confirmation.status };
+    const resolved = strongestCheckStatus(actual, confirmation.status);
+    return { ...b, check_in_status: resolved };
   });
 }
 
@@ -411,13 +417,119 @@ function getRangeState(scope) {
   return state;
 }
 
-// Status hotfix: use the full bookings endpoint with check_in_status=1 as
-// the authoritative source. Do not replay potentially stale incremental rows
-// over a fresh booking until the live updates schema/order is verified.
+// Restore the original updates request, without merging whole booking records.
+// The full read remains authoritative for reservation existence and details.
+async function getBookingsUpdates({ lid, token }) {
+  const sinceIso = new Date(Date.now() - 24 * 60 * 60 * 1000 + 60 * 1000).toISOString();
+  const params = new URLSearchParams({ date: sinceIso, lid: String(lid) });
+  const response = await fetch(`https://greenburghlibrary.libcal.com/1.1/space/bookings/updates?${params}`, {
+    headers: { Authorization: `Bearer ${token}`, Accept: "application/json", "Cache-Control": "no-cache, no-store", Pragma: "no-cache" },
+    timeout: LIBCAL_TIMEOUT_MS,
+  });
+  if (!response.ok) {
+    if (response.status === 401) libCalTokenCache = null;
+    throw new Error(`HTTP ${response.status}`);
+  }
+  const rows = await response.json();
+  if (!Array.isArray(rows)) throw new Error("Unexpected booking updates response");
+  return rows;
+}
+
+// Rate-limited, privacy-safe diagnostics: never log patron data, codes,
+// full records, request bodies, or credentials. No setup required.
+let lastReconcileLog = 0;
+let lastReconcileSignature = "";
+let lastUpdatesFailureLog = 0;
+function safeStatusValue(value) {
+  if (value === undefined) return "<missing>";
+  if (value === null || typeof value === "boolean" || typeof value === "number") return value;
+  if (typeof value === "string" && /^[a-zA-Z0-9_ -]{0,32}$/.test(value)) return value;
+  return `<${typeof value}; omitted>`;
+}
+function reconcileBookingStatuses(bookings, updates, itemIds) {
+  const bookingsById = new Map();
+  const updatesById = new Map();
+  for (const b of bookings) {
+    if (!b?.bookId) continue;
+    const key = String(b.bookId);
+    if (!bookingsById.has(key)) bookingsById.set(key, []);
+    bookingsById.get(key).push(b);
+  }
+  for (const u of updates) {
+    if (!u?.bookId) continue;
+    const key = String(u.bookId);
+    if (!bookingsById.has(key)) continue;
+    if (!updatesById.has(key)) updatesById.set(key, []);
+    updatesById.get(key).push(u);
+  }
+  const discrepancies = [];
+  const debugId = String(process.env.POD_STATUS_DEBUG_BOOK_ID || "").trim();
+  const debug = [];
+  const result = bookings.map(b => {
+    if (!b || !itemIds.has(String(b.eid))) return b;
+    const id = String(b.bookId || "");
+    const baseStatus = normalizeCheckInStatus(b.check_in_status);
+    let resolved = baseStatus;
+    const matching = (updatesById.get(id) || []).filter(u => {
+      // A bookId may represent multiple spaces. Do not apply a row from a
+      // different space; if eid is absent, only match an unambiguous booking.
+      if (u.eid != null && String(u.eid).trim()) return String(u.eid) === String(b.eid);
+      return bookingsById.get(id)?.length === 1;
+    });
+    for (const u of matching) {
+      resolved = strongestCheckStatus(resolved, normalizeCheckInStatus(u.check_in_status));
+    }
+    if (baseStatus === "Status Unknown" || matching.some(u => normalizeCheckInStatus(u.check_in_status) !== baseStatus)) {
+      discrepancies.push({
+        full: safeStatusValue(b.check_in_status),
+        updates: matching.map(u => safeStatusValue(u.check_in_status)),
+        resolved,
+      });
+    }
+    if (debugId && id === debugId) {
+      debug.push({ bookId: id, eid: String(b.eid), full: safeStatusValue(b.check_in_status),
+        updates: matching.map(u => safeStatusValue(u.check_in_status)), resolved,
+        fullFields: Object.keys(b).filter(k => /status|check.?in|check.?out/i.test(k)),
+        updateFields: [...new Set(matching.flatMap(u => Object.keys(u).filter(k => /status|check.?in|check.?out/i.test(k))))] });
+    }
+    return { ...b, check_in_status: resolved };
+  });
+  const summary = { compared: bookings.length, updateRows: updates.length, discrepancies: discrepancies.length,
+    examples: discrepancies.slice(0, 6), ...(debug.length ? { debug } : {}) };
+  // Log at most once per minute; also log an initial result even if no mismatch.
+  const signature = JSON.stringify(summary);
+  if (!lastReconcileLog || (Date.now() - lastReconcileLog >= 60000 &&
+      (signature !== lastReconcileSignature || debug.length))) {
+    console.log("LIBCAL STATUS RECONCILIATION", summary);
+    lastReconcileLog = Date.now();
+    lastReconcileSignature = signature;
+  }
+  return result;
+}
+
 async function synchronizeReservations(scope) {
   const token = await getLibCalToken();
-  const base = await fetchFullReservations({ ...scope, token });
-  return { ...base, completedAt: Date.now() };
+  // Read both endpoints concurrently. A failed updates request must not be
+  // silently mistaken for an empty successful response.
+  const [base, updateResult] = await Promise.all([
+    fetchFullReservations({ ...scope, token }),
+    getBookingsUpdates({ lid: scope.lid, token }).then(rows => ({ rows }), error => ({ error })),
+  ]);
+  const itemIds = new Set(base.items.map(it => String(it.id)));
+  if (updateResult.error) {
+    if (!lastUpdatesFailureLog || Date.now() - lastUpdatesFailureLog >= 60000) {
+      console.warn("LIBCAL STATUS UPDATES UNAVAILABLE", updateResult.error.message);
+      lastUpdatesFailureLog = Date.now();
+    }
+    // Positive full-read statuses remain usable; unconfirmed negatives are
+    // marked unknown because we could not retrieve the second status source.
+    return { ...base, bookings: base.bookings.map(b => {
+      if (!b || !itemIds.has(String(b.eid))) return b;
+      const status = normalizeCheckInStatus(b.check_in_status);
+      return { ...b, check_in_status: CHECK_STATUS_RANK[status] > 0 ? status : "Status Unknown" };
+    }), completedAt: Date.now(), statusWarning: true };
+  }
+  return { ...base, bookings: reconcileBookingStatuses(base.bookings, updateResult.rows, itemIds), completedAt: Date.now() };
 }
 
 async function getReservationSnapshot(scope, force) {
@@ -599,6 +711,7 @@ app.get("/api/pods-status", async (req, res) => {
       range: { start: toYMD(startDate), end: toYMD(endDate), days: rangeDays },
       now: snapshot.completedAt ? new Date(snapshot.completedAt).toISOString() : now.toISOString(),
       count: results.length,
+      statusWarning: Boolean(snapshot.statusWarning),
       results,
     });
   } catch (e) {
