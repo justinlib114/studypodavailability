@@ -378,8 +378,6 @@ async function readFreshReservations(scope, source) {
     const processingStart = Date.now();
     const merged = overlayBookingStatuses(bookings, updates, new Set(items.map(it => String(it.id))));
     timings.processingMs = Date.now() - processingStart;
-    console.log("LIBCAL REFRESH TIMING", { ...timings, totalMs: Date.now() - started,
-      items: items.length, bookings: bookings.length, updateRows: updates.length, ...merged.stats });
     return { items, bookings: merged.bookings, completedAt: Date.now() };
   } catch (error) {
     // Do not publish an incomplete refresh. The browser keeps its last good
