@@ -559,6 +559,7 @@ app.get("/api/pods-status", async (req, res) => {
    API: reservation actions
 ============================ */
 app.post("/api/reservation-action", async (req, res) => {
+  let actionDetails = null;
   try {
     const action = String(req.body.action || "").trim().toLowerCase();
     const bookId = String(req.body.bookId || "").trim();
@@ -581,7 +582,15 @@ app.post("/api/reservation-action", async (req, res) => {
 
     const endpoint = action === "checkin" ? "/space/checkin" : "/space/checkout";
 
-    console.log("RESERVATION ACTION", { action });
+    // Audit reservation actions without recording patron names or check-in codes.
+    // Staff attribution comes from the authenticated session, not the request body.
+    actionDetails = {
+      action,
+      bookId,
+      podName,
+      timeRange,
+      performedBy: req.session?.user?.email || "unknown",
+    };
 
     let result;
     let alreadyCompleted = false;
@@ -595,8 +604,12 @@ app.post("/api/reservation-action", async (req, res) => {
       if (error.httpStatus !== 400 || !expected.test(error.message)) throw error;
       alreadyCompleted = true;
       result = null;
-      console.log("RESERVATION ACTION ALREADY COMPLETED", { action });
     }
+    console.log("RESERVATION ACTION", {
+      ...actionDetails,
+      outcome: alreadyCompleted ? "already completed" : "success",
+      completedAt: new Date().toISOString(),
+    });
     res.json({
       ok: true,
       action,
@@ -607,7 +620,12 @@ app.post("/api/reservation-action", async (req, res) => {
       result,
     });
   } catch (e) {
-    console.error("Reservation action error", { actionFailed: true, httpStatus: e.httpStatus || null });
+    console.error("Reservation action error", {
+      ...actionDetails,
+      actionFailed: true,
+      httpStatus: e.httpStatus || null,
+      completedAt: new Date().toISOString(),
+    });
     res.status(500).json({
       ok: false,
       error: "Reservation action failed.",
