@@ -691,11 +691,9 @@ async function loadData(force = false, source = force ? "manual" : "automatic") 
   const tbody = document.getElementById("rows");
   const meta = document.getElementById("meta");
 
-  const startEl = document.getElementById("start");
-  const endEl = document.getElementById("end");
-
-  const start = startEl?.value || ymdToday();
-  const end = endEl?.value || start;
+  const dateEl = document.getElementById("date");
+  const selectedDate = dateEl?.value || ymdToday();
+  if (dateEl && !dateEl.value) dateEl.value = selectedDate;
 
   // Keep the previous reservation data visible during background polling.
   // Otherwise the entire table would flash "Loading" every minute.
@@ -712,7 +710,7 @@ async function loadData(force = false, source = force ? "manual" : "automatic") 
   }
 
   try {
-    const url = `/api/pods-status?start=${encodeURIComponent(start)}&end=${encodeURIComponent(end)}&source=${encodeURIComponent(source)}&_ts=${Date.now()}`;
+    const url = `/api/pods-status?start=${encodeURIComponent(selectedDate)}&end=${encodeURIComponent(selectedDate)}&source=${encodeURIComponent(source)}&_ts=${Date.now()}`;
     const r = await fetch(url, {
       signal: controller.signal,
       cache: "no-store",
@@ -736,7 +734,7 @@ async function loadData(force = false, source = force ? "manual" : "automatic") 
     incidentPods = data.results;
     const updated = new Date(data.now).toLocaleString();
 
-    meta.textContent = `Range: ${data.range.start} → ${data.range.end} (${data.range.days} day${data.range.days === 1 ? "" : "s"}) | Updated: ${updated}`;
+    meta.textContent = `Date: ${data.range.start} | Updated: ${updated}`;
     hasLoadedReservations = true;
     // Avoid replacing focused controls, chime history and countdown elements
     // every minute if the actual reservations have not changed.
@@ -837,11 +835,11 @@ window.addEventListener("DOMContentLoaded", () => loadData(true, "initial"));
 
 (() => {
   const today = ymdToday();
-  const startEl = document.getElementById("start");
-  const endEl = document.getElementById("end");
-
-  if (startEl && !startEl.value) startEl.value = today;
-  if (endEl && !endEl.value) endEl.value = today;
+  const dateEl = document.getElementById("date");
+  if (dateEl && !dateEl.value) dateEl.value = today;
+  dateEl?.addEventListener("change", () => {
+    if (dateEl.value) void loadData(true, "manual");
+  });
 })();
 
 window.addEventListener("DOMContentLoaded", initIncidentReporting);
