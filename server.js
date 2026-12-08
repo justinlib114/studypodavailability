@@ -582,11 +582,12 @@ app.post("/api/reservation-action", async (req, res) => {
 
     const endpoint = action === "checkin" ? "/space/checkin" : "/space/checkout";
 
-    // Audit reservation actions without recording patron names or check-in codes.
+    // Audit reservation actions with patron names, but never record check-in codes.
     // Staff attribution comes from the authenticated session, not the request body.
     actionDetails = {
       action,
       bookId,
+      patronName: patron.slice(0, 150),
       podName,
       timeRange,
       performedBy: req.session?.user?.email || "unknown",
