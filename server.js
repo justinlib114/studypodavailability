@@ -18,8 +18,14 @@ app.use((req, res, next) => {
 
 app.use(express.json());
 
+// Tablet messaging: only the token-bound receipt route is public.
+// Message sending and status use the existing Google staff authentication.
+const podMessages = require("./pod-messages")();
+podMessages.registerTabletReceipt(app);
+
 // Google Workspace authentication
 require("./staff-auth")(app);
+podMessages.registerStaffRoutes(app);
 
 app.use(express.static("public"));
 
@@ -724,6 +730,7 @@ app.get("/api/pod-alert/:eid", (req, res) => {
     return res.json({
       ok: true,
       alert: null,
+      message: podMessages.publicMessage(eid, req.get("Origin")),
     });
   }
 
@@ -736,12 +743,14 @@ app.get("/api/pod-alert/:eid", (req, res) => {
     return res.json({
       ok: true,
       alert: null,
+      message: podMessages.publicMessage(eid, req.get("Origin")),
     });
   }
 
   res.json({
     ok: true,
     alert,
+    message: podMessages.publicMessage(eid, req.get("Origin")),
   });
 });
 
