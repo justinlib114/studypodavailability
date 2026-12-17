@@ -2,15 +2,15 @@ let incidentPods = [];
 let autoRefreshTimer = null;
 let countdownTimer = null;
 
-// Poll for new LibCal bookings 20 seconds after each completed request.
-// Keeping the timer completion-based prevents automatic requests overlapping.
-const RESERVATION_REFRESH_MS = 20_000;
-const CHIME_HISTORY_REFRESH_MS = 60_000;
-let reservationRefreshInProgress = false;
-let reservationRefreshQueued = false;
+// Each refresh reads LibCal directly. Only one reservation read per tab at a time.
+const RESERVATION_REFRESH_MS = 60_000;
+const RESERVATION_REQUEST_TIMEOUT_MS = 75_000;
+let reservationRequest = null;
+let queuedRefresh = null;
+let reservationActionPending = false;
+let lastReservationSignature = null;
 let hasLoadedReservations = false;
 let cachedChimeHistory = null;
-let chimeHistoryLoadedAt = 0;
 let chimeHistoryInFlight = null;
 
 function ymdToday() {
@@ -96,7 +96,7 @@ function renderCountdown() {
 function normalizeStatus(status) {
   const s = String(status || "").trim().toLowerCase();
 
-  if (!s || s === "-" || s === "not checked in") return "not_checked_in";
+  if (s === "-" || s === "not checked in") return "not_checked_in";
   if (s === "in" || s === "checked in") return "checked_in";
   if (s === "out" || s === "checked out") return "checked_out";
 
@@ -110,7 +110,7 @@ function renderCheckStatusText(reservation) {
 
   if (normalized === "checked_in") return "Checked In";
   if (normalized === "checked_out") return "Checked Out";
-  return "Not Checked In";
+  return normalized === "not_checked_in" ? "Not Checked In" : "Status Unknown";
 }
 
 function renderCheckStatusClass(reservation) {
@@ -120,7 +120,7 @@ function renderCheckStatusClass(reservation) {
 
   if (normalized === "checked_in") return "check-in";
   if (normalized === "checked_out") return "check-out";
-  return "check-none";
+  return normalized === "not_checked_in" ? "check-none" : "muted";
 }
 
 function renderStatusCell(p) {
@@ -155,7 +155,7 @@ function getButtonState(reservation) {
     };
   }
 
-  if (normalized === "checked_out") {
+  if (normalized === "checked_out" || normalized === "unknown") {
     return {
       canCheckIn: false,
       canCheckOut: false,
@@ -411,13 +411,15 @@ function clearMessage() {
 }
 
 function setBusyState(isBusy) {
+  if (reservationActionPending === isBusy) return;
+  reservationActionPending = isBusy;
   document.querySelectorAll(".action-btn").forEach((btn) => {
-    btn.dataset.wasDisabled = btn.disabled ? "true" : "false";
-
     if (isBusy) {
+      btn.dataset.wasDisabled = btn.disabled ? "true" : "false";
       btn.disabled = true;
-    } else {
+    } else if (btn.dataset.wasDisabled !== undefined) {
       btn.disabled = btn.dataset.wasDisabled === "true";
+      delete btn.dataset.wasDisabled;
     }
   });
 
@@ -447,6 +449,7 @@ async function postReservationAction(payload) {
 }
 
 async function handleReservationAction(container, action) {
+  if (reservationActionPending) return;
   try {
     const payload = {
       action,
@@ -467,20 +470,25 @@ async function handleReservationAction(container, action) {
     }
 
     setBusyState(true);
+    // A read begun before the action must not repaint the table afterward.
+    // Let it finish instead of spawning competing server-side API requests.
+    if (reservationRequest) reservationRequest.discard = true;
+    if (autoRefreshTimer) clearTimeout(autoRefreshTimer);
     showMessage(`${action === "checkin" ? "Checking in" : "Checking out"} ${payload.patron || "reservation"}...`, "info");
 
     const result = await postReservationAction(payload);
 
-    alert(result.message || "Action completed.");
+    setBusyState(false);
+    void loadData(true, "action");
     showMessage(result.message || "Action completed.", "success");
-
-    setTimeout(() => {
-      loadData();
-    }, 1200);
+    // A confirmed prior action is informational, not a new action or an error.
+    if (!result.alreadyCompleted) alert(result.message || "Action completed.");
   } catch (e) {
+    setBusyState(false);
+    // Reconcile the displayed state even when the action fails.
+    void loadData(true, "action");
     showMessage(e.message || "Action failed.", "error");
     alert(e.message || "Action failed.");
-    setBusyState(false);
   }
 }
 
@@ -504,7 +512,7 @@ function wireActionButtons() {
 }
 
 
-// Update the compact history under every pod's chime button.
+// Update the compact chime/message history under each pod.
 // The server is the source of truth, so multiple staff computers see the
 // same counts after refreshing. This does not affect the tablet polling API.
 function formatChimeSentTime(iso) {
@@ -519,26 +527,32 @@ function formatChimeSentTime(iso) {
   }).format(date);
 }
 
-// Repaint the chime summaries immediately from the last successful read.
+// Repaint the sent-history summaries immediately from the last successful read.
 // This keeps their counts visible when reservations update more frequently.
 function renderPodAlertHistory(data) {
   document.querySelectorAll(".pod-alert-history").forEach((details) => {
     const eid = details.dataset.eid;
-    const entries = data.pods?.[eid]?.sentAt || [];
-    const count = data.pods?.[eid]?.count || 0;
+    const podHistory = data.pods?.[eid];
+    // Accept the legacy chime-only response during a staged deployment.
+    const entries = podHistory?.entries || (podHistory?.sentAt || [])
+      .map((sentAt) => ({ sentAt, type: "chime" }));
+    const chimes = podHistory?.chimeCount ?? entries.filter((item) => item.type === "chime").length;
+    const messages = podHistory?.messageCount ?? entries.filter((item) => item.type === "message").length;
+    const count = chimes + messages;
     const summary = details.querySelector("summary");
     const list = details.querySelector(".pod-alert-history-list");
-    summary.textContent = `Sent today: ${count}`;
+    summary.textContent = `Sent today: ${count} (${chimes} chime${chimes === 1 ? "" : "s"}, ${messages} message${messages === 1 ? "" : "s"})`;
     list.replaceChildren();
 
     if (entries.length === 0) {
       const item = document.createElement("li");
-      item.textContent = "No overtime chimes sent today.";
+      item.textContent = "No chimes or messages sent today.";
       list.appendChild(item);
     } else {
-      entries.forEach((sentAt) => {
+      entries.forEach(({ type, sentAt }) => {
         const item = document.createElement("li");
-        item.textContent = `Sent at ${formatChimeSentTime(sentAt)}`;
+        const label = type === "message" ? "Tablet message" : "Overtime chime";
+        item.textContent = `${label} — ${formatChimeSentTime(sentAt)}`;
         list.appendChild(item);
       });
     }
@@ -547,23 +561,22 @@ function renderPodAlertHistory(data) {
 
 async function refreshPodAlertHistory(force = false) {
   // A history snapshot from yesterday must not appear in today's dashboard.
-  if (cachedChimeHistory && cachedChimeHistory.date !== ymdToday()) {
+  // Use library time, even on a staff computer in another timezone.
+  const dateParts = Object.fromEntries(new Intl.DateTimeFormat("en-US", {
+    timeZone: "America/New_York", year: "numeric", month: "2-digit", day: "2-digit",
+  }).formatToParts(new Date()).map(({ type, value }) => [type, value]));
+  const libraryToday = `${dateParts.year}-${dateParts.month}-${dateParts.day}`;
+  if (cachedChimeHistory && cachedChimeHistory.date !== libraryToday) {
     cachedChimeHistory = null;
-    chimeHistoryLoadedAt = 0;
   }
 
   if (cachedChimeHistory) renderPodAlertHistory(cachedChimeHistory);
 
-  // Reservation updates every 20 seconds; don't also query Google Sheets
-  // every 20 seconds. Keep the existing ~1-minute history update cadence.
-  if (!force && cachedChimeHistory &&
-      Date.now() - chimeHistoryLoadedAt < CHIME_HISTORY_REFRESH_MS) {
-    return;
-  }
-
-  if (chimeHistoryInFlight) {
+  // The history endpoint now reads Render memory only. Refresh with each
+  // reservation update and immediately after a chime or message is sent.
+  // If a read started before a send completed, force a fresh read afterward.
+  while (chimeHistoryInFlight) {
     if (!force) return chimeHistoryInFlight;
-    // A newly sent chime requires a fresh read after any earlier read ends.
     await chimeHistoryInFlight;
   }
 
@@ -577,11 +590,10 @@ async function refreshPodAlertHistory(force = false) {
       if (!data.ok) throw new Error("Alert history unavailable");
 
       cachedChimeHistory = data;
-      chimeHistoryLoadedAt = Date.now();
       renderPodAlertHistory(data);
     } catch (error) {
-      // An occasional Sheets error must not affect LibCal reservations.
-      console.warn("Overtime chime history unavailable:", error.message);
+      // A history request error must not affect LibCal reservations.
+      console.warn("Pod send history unavailable:", error.message);
       if (!cachedChimeHistory) {
         document.querySelectorAll(".pod-alert-history summary").forEach((summary) => {
           summary.textContent = "History unavailable";
@@ -659,50 +671,59 @@ function wireOvertimeAlertButtons() {
   });
 }
 
-async function loadData() {
-  if (reservationRefreshInProgress) {
-    // Honor a manual Refresh click made while an earlier API call is running.
-    reservationRefreshQueued = true;
+async function loadData(force = false, source = force ? "manual" : "automatic") {
+  if (reservationActionPending) {
+    if (force) queuedRefresh = source;
     return;
   }
-  reservationRefreshInProgress = true;
+  if (reservationRequest) {
+    if (force) {
+      queuedRefresh = source;
+      reservationRequest.discard = true;
+      const button = document.getElementById("refresh");
+      if (button) { button.textContent = "Refresh queued…"; button.setAttribute("aria-busy", "true"); }
+    }
+    return;
+  }
+  queuedRefresh = null;
+  const controller = new AbortController();
+  const request = { controller, timedOut: false, discard: false };
+  reservationRequest = request;
+  const timeout = setTimeout(() => {
+    request.timedOut = true;
+    controller.abort();
+  }, RESERVATION_REQUEST_TIMEOUT_MS);
+  const refreshBtn = document.getElementById("refresh");
+  if (force && refreshBtn) {
+    refreshBtn.textContent = "Refreshing…";
+    refreshBtn.setAttribute("aria-busy", "true");
+  }
 
   const tbody = document.getElementById("rows");
   const meta = document.getElementById("meta");
 
-  const startEl = document.getElementById("start");
-  const endEl = document.getElementById("end");
-
-  const start = startEl?.value || ymdToday();
-  const end = endEl?.value || start;
-
-  // Preserve each expanded history while the dashboard auto-refreshes.
-  const expandedHistories = new Set(
-    Array.from(tbody.querySelectorAll(".pod-alert-history[open]"),
-      (details) => details.dataset.eid)
-  );
+  const dateEl = document.getElementById("date");
+  const selectedDate = dateEl?.value || ymdToday();
+  if (dateEl && !dateEl.value) dateEl.value = selectedDate;
 
   // Keep the previous reservation data visible during background polling.
-  // Otherwise the entire table would flash "Loading" every 20 seconds.
+  // Otherwise the entire table would flash "Loading" every minute.
   if (!hasLoadedReservations) {
     tbody.innerHTML = `<tr><td colspan="6" class="muted">Loading…</td></tr>`;
   }
 
-  clearMessage();
+  if (((force && source !== "action") || !hasLoadedReservations) &&
+      !document.getElementById("message")?.textContent.startsWith("Reservation refresh failed.")) clearMessage();
 
   if (autoRefreshTimer) {
     clearTimeout(autoRefreshTimer);
     autoRefreshTimer = null;
   }
 
-  if (countdownTimer) {
-    clearInterval(countdownTimer);
-    countdownTimer = null;
-  }
-
   try {
-    const url = `/api/pods-status?start=${encodeURIComponent(start)}&end=${encodeURIComponent(end)}&_ts=${Date.now()}`;
+    const url = `/api/pods-status?start=${encodeURIComponent(selectedDate)}&end=${encodeURIComponent(selectedDate)}&source=${encodeURIComponent(source)}&_ts=${Date.now()}`;
     const r = await fetch(url, {
+      signal: controller.signal,
       cache: "no-store",
       headers: {
         "Cache-Control": "no-cache",
@@ -715,16 +736,39 @@ async function loadData() {
     }
 
     const data = await r.json();
-    incidentPods = Array.isArray(data.results) ? data.results : [];
+    if (reservationRequest !== request || request.discard || reservationActionPending) return;
+    if (controller.signal.aborted) throw new Error("Request aborted");
+    if (!data || !Array.isArray(data.results) || !data.range || !Number.isFinite(Date.parse(data.now))) {
+      throw new Error("Unexpected reservation response.");
+    }
+    if (document.getElementById("message")?.textContent.startsWith("Reservation refresh failed.")) clearMessage();
+    incidentPods = data.results;
     const updated = new Date(data.now).toLocaleString();
 
-    meta.textContent = `Range: ${data.range.start} → ${data.range.end} (${data.range.days} day${data.range.days === 1 ? "" : "s"}) | Updated: ${updated}`;
+    meta.textContent = `Date: ${data.range.start} | Updated: ${updated}`;
     hasLoadedReservations = true;
+    // Avoid replacing focused controls, chime history and countdown elements
+    // every minute if the actual reservations have not changed.
+    const signature = JSON.stringify([data.range, data.results]);
+    if (signature === lastReservationSignature) {
+      renderCountdown();
+      void refreshPodAlertHistory();
+      return;
+    }
+    lastReservationSignature = signature;
+    if (countdownTimer) clearInterval(countdownTimer);
+    countdownTimer = null;
 
     if (!data.results || !data.results.length) {
       tbody.innerHTML = `<tr><td colspan="6" class="muted">No pods returned.</td></tr>`;
       return;
     }
+
+    // Preserve each expanded history while the dashboard auto-refreshes.
+    const expandedHistories = new Set(
+      Array.from(tbody.querySelectorAll(".pod-alert-history[open]"),
+        (details) => details.dataset.eid)
+    );
 
     tbody.innerHTML = data.results
       .map((p) => `
@@ -746,7 +790,7 @@ async function loadData() {
               class="pod-alert-history"
               data-eid="${escapeHtml(p.eid || "")}" 
               ${expandedHistories.has(String(p.eid)) ? "open" : ""}>
-              <summary>Sent today: …</summary>
+              <summary title="Counts include queued sends, not acknowledgments. Reset at midnight New York time or when the server restarts.">Sent today: …</summary>
               <ol class="pod-alert-history-list">
                 <li>Loading history…</li>
               </ol>
@@ -761,44 +805,52 @@ async function loadData() {
     wireOvertimeAlertButtons();
     renderCountdown();
 
-    // Load chime history independently; Google Sheets must not delay the
-    // next reservation refresh. Chime errors are handled inside this function.
+    // Refresh the lightweight in-memory history independently of bookings.
+    // Send-history errors are handled inside this function.
     void refreshPodAlertHistory();
 
     countdownTimer = setInterval(renderCountdown, 30000);
   } catch (e) {
+    if (reservationRequest !== request || request.discard || reservationActionPending) return;
+    const message = request.timedOut ? "LibCal request timed out. Please retry." : e.message;
     if (hasLoadedReservations) {
-      // Preserve last-known bookings and their previous Updated timestamp.
-      showMessage(`Reservation refresh failed. Showing last retrieved data: ${e.message}`, "error");
+      showMessage(`Reservation refresh failed. Showing last retrieved data: ${message}`, "error");
     } else {
       meta.textContent = "—";
-      tbody.innerHTML = `<tr><td colspan="6" class="error">${escapeHtml(e.message)}</td></tr>`;
+      tbody.innerHTML = `<tr><td colspan="6" class="error">${escapeHtml(message)}</td></tr>`;
     }
   } finally {
-    reservationRefreshInProgress = false;
-    setBusyState(false);
-
-    // Manual requests made mid-refresh run immediately afterward. Otherwise
-    // the next automatic API call begins 20 seconds after completion.
-    if (reservationRefreshQueued) {
-      reservationRefreshQueued = false;
-      autoRefreshTimer = setTimeout(loadData, 0);
-    } else {
-      autoRefreshTimer = setTimeout(loadData, RESERVATION_REFRESH_MS);
+    clearTimeout(timeout);
+    // Finish the current request, then run at most one queued manual/action refresh.
+    if (reservationRequest === request) {
+      reservationRequest = null;
+      if (refreshBtn) {
+        refreshBtn.textContent = "Refresh";
+        refreshBtn.removeAttribute("aria-busy");
+      }
+      if (!reservationActionPending) {
+        if (queuedRefresh) {
+          const nextSource = queuedRefresh;
+          queuedRefresh = null;
+          void loadData(true, nextSource);
+        } else {
+          autoRefreshTimer = setTimeout(() => loadData(false, "automatic"), RESERVATION_REFRESH_MS);
+        }
+      }
     }
   }
 }
 
-document.getElementById("refresh").addEventListener("click", loadData);
-window.addEventListener("DOMContentLoaded", loadData);
+document.getElementById("refresh").addEventListener("click", () => loadData(true));
+window.addEventListener("DOMContentLoaded", () => loadData(true, "initial"));
 
 (() => {
   const today = ymdToday();
-  const startEl = document.getElementById("start");
-  const endEl = document.getElementById("end");
-
-  if (startEl && !startEl.value) startEl.value = today;
-  if (endEl && !endEl.value) endEl.value = today;
+  const dateEl = document.getElementById("date");
+  if (dateEl && !dateEl.value) dateEl.value = today;
+  dateEl?.addEventListener("change", () => {
+    if (dateEl.value) void loadData(true, "manual");
+  });
 })();
 
 window.addEventListener("DOMContentLoaded", initIncidentReporting);

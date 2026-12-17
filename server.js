@@ -18,8 +18,16 @@ app.use((req, res, next) => {
 
 app.use(express.json());
 
+// Tablet messaging: only the token-bound receipt route is public.
+// Message sending and status use the existing Google staff authentication.
+const podMessages = require("./pod-messages")({
+  onMessageSent: ({ eid, id, sentAt }) => recordPodAlertSent(eid, id, sentAt, "message"),
+});
+podMessages.registerTabletReceipt(app);
+
 // Google Workspace authentication
 require("./staff-auth")(app);
+podMessages.registerStaffRoutes(app);
 
 app.use(express.static("public"));
 
@@ -32,19 +40,11 @@ const podAlerts = new Map();
 let podAlertSequence = 0;
 const POD_ALERT_TTL_MS = 60 * 1000;
 
-// Today's sent-alert history is shared by all staff dashboards connected to
+// Today's sent chime/message history is shared by all staff dashboards connected to
 // this Render process. It is distinct from the 60-second tablet alert queue.
 // In-memory records reset if Render restarts or redeploys the service.
 const podAlertHistory = new Map();
 const LIBRARY_TIME_ZONE = "America/New_York";
-// External history is stored in a private Google Sheet by the existing
-// signed Google Apps Script service. The in-memory map is a fallback only.
-const CHIME_HISTORY_NAMESPACE = String(
-  process.env.POD_CHIME_HISTORY_NAMESPACE || "production"
-).trim();
-let chimeSheetCache = { date: "", timestamp: 0, rows: [] };
-let chimeSheetInFlight = null;
-
 function getLibraryDateKey(date = new Date()) {
   const parts = new Intl.DateTimeFormat("en-US", {
     timeZone: LIBRARY_TIME_ZONE,
@@ -62,103 +62,33 @@ function pruneOldPodAlertHistory(today) {
   }
 }
 
-/* ============================
-   Persistent chime history via Google Apps Script + Sheets
-   Uses the existing POD_INCIDENT_SCRIPT_URL and shared HMAC secret.
-   No patron or reservation data is transmitted.
-============================ */
-async function signedChimeHistoryRequest(payload) {
-  const crypto = require("node:crypto");
-  const config = incidentMailerConfig();
-  const payloadString = JSON.stringify({
-    ...payload,
-    namespace: CHIME_HISTORY_NAMESPACE,
-    issuedAt: Date.now(),
-  });
-  const signature = crypto.createHmac("sha256", config.secret)
-    .update(payloadString, "utf8").digest("hex");
-  const controller = new AbortController();
-  const timeout = setTimeout(() => controller.abort(), 15000);
-  try {
-    const response = await fetch(config.url, {
-      method: "POST",
-      headers: { "Content-Type": "text/plain; charset=utf-8" },
-      body: JSON.stringify({ payload: payloadString, signature }),
-      redirect: "follow",
-      signal: controller.signal,
-    });
-    if (!response.ok) throw new Error(`Chime history service HTTP ${response.status}`);
-    const value = await response.json();
-    if (!value || value.ok !== true || value.action !== payload.action) {
-      throw new Error("Chime history service did not confirm the request");
-    }
-    return value;
-  } finally {
-    clearTimeout(timeout);
+// Record only successful queues, not delivery receipts, retries, or acknowledgments.
+function recordPodAlertSent(eid, id, createdAt, type) {
+  const today = getLibraryDateKey(new Date(createdAt));
+  pruneOldPodAlertHistory(today);
+  let history = podAlertHistory.get(eid);
+  if (!history) {
+    history = { date: today, alerts: [] };
+    podAlertHistory.set(eid, history);
   }
+  history.alerts.push({ id, createdAt, type });
 }
 
-async function saveChimeToSheet(alert, sentBy) {
-  const date = getLibraryDateKey(new Date(alert.createdAt));
-  const result = await signedChimeHistoryRequest({
-    action: "chime-write",
-    date,
-    eid: alert.eid,
-    id: alert.id,
-    createdAt: alert.createdAt,
-    sentBy,
-  });
-  if (result.id !== alert.id) throw new Error("Chime save acknowledgment mismatched");
-  // Invalidate cached cloud history after successful write.
-  chimeSheetCache.timestamp = 0;
-  return true;
-}
-
-async function getChimesFromSheet(date) {
-  const ageMs = Date.now() - chimeSheetCache.timestamp;
-  if (chimeSheetCache.date === date && ageMs < 20000) {
-    return chimeSheetCache.rows;
-  }
-  if (!chimeSheetInFlight) {
-    chimeSheetInFlight = signedChimeHistoryRequest({
-      action: "chime-read",
-      date,
-    }).then((result) => {
-      if (!Array.isArray(result.rows)) throw new Error("Invalid chime history rows");
-      const rows = result.rows.filter((row) =>
-        row && /^\d+$/.test(String(row.eid || "")) &&
-        typeof row.id === "string" && typeof row.createdAt === "string" &&
-        Number.isFinite(Date.parse(row.createdAt))
-      );
-      chimeSheetCache = { date, timestamp: Date.now(), rows };
-      return rows;
-    }).finally(() => { chimeSheetInFlight = null; });
-  }
-  return chimeSheetInFlight;
-}
-
-function buildChimeHistoryResponse(today, sheetRows) {
-  const byPod = new Map();
-  function insert(eid, item) {
-    if (!byPod.has(eid)) byPod.set(eid, new Map());
-    const map = byPod.get(eid);
-    // Deduplicate across Render's memory and the Google Sheet.
-    map.set(String(item.id), String(item.createdAt));
-  }
-  for (const [eid, record] of podAlertHistory.entries()) {
-    if (record.date === today) {
-      for (const item of record.alerts) insert(eid, item);
-    }
-  }
-  for (const row of sheetRows) {
-    if (getLibraryDateKey(new Date(row.createdAt)) === today) {
-      insert(String(row.eid), row);
-    }
-  }
+// Return only the current Render process's daily history. No external I/O.
+// Keep the existing count and sentAt properties; add counts and typed entries.
+function buildPodAlertHistoryResponse(today) {
   const pods = {};
-  for (const [eid, entries] of byPod.entries()) {
-    const times = [...entries.values()].sort((a, b) => Date.parse(b) - Date.parse(a));
-    pods[eid] = { count: times.length, sentAt: times };
+  for (const [eid, record] of podAlertHistory.entries()) {
+    if (record.date !== today) continue;
+    const entries = record.alerts.map(({ createdAt, type }) => ({
+      sentAt: createdAt, type,
+    })).sort((a, b) => Date.parse(b.sentAt) - Date.parse(a.sentAt));
+    const chimeCount = entries.filter((entry) => entry.type === "chime").length;
+    const messageCount = entries.filter((entry) => entry.type === "message").length;
+    pods[eid] = {
+      count: entries.length, chimeCount, messageCount,
+      sentAt: entries.map((entry) => entry.sentAt), entries,
+    };
   }
   return { ok: true, date: today, timeZone: LIBRARY_TIME_ZONE, pods };
 }
@@ -177,13 +107,13 @@ function parseYMD(s) {
   const m = /^(\d{4})-(\d{2})-(\d{2})$/.exec(String(s || ""));
   if (!m) return null;
   const d = new Date(Number(m[1]), Number(m[2]) - 1, Number(m[3]));
-  return isNaN(d.getTime()) ? null : d;
+  return isNaN(d.getTime()) || toYMD(d) !== String(s) ? null : d;
 }
 
 function daysBetweenInclusive(startDate, endDate) {
   const msPerDay = 24 * 60 * 60 * 1000;
-  const a = new Date(startDate.getFullYear(), startDate.getMonth(), startDate.getDate()).getTime();
-  const b = new Date(endDate.getFullYear(), endDate.getMonth(), endDate.getDate()).getTime();
+  const a = Date.UTC(startDate.getFullYear(), startDate.getMonth(), startDate.getDate());
+  const b = Date.UTC(endDate.getFullYear(), endDate.getMonth(), endDate.getDate());
   return Math.floor((b - a) / msPerDay) + 1;
 }
 
@@ -196,17 +126,19 @@ function isSameLocalDay(dateValue, ymdString) {
   if (!dateValue || !ymdString) return false;
   const d = new Date(dateValue);
   if (isNaN(d.getTime())) return false;
-  return toYMD(d) === ymdString;
+  return getLibraryDateKey(d) === ymdString;
 }
 
 function normalizeCheckInStatus(value) {
-  const v = String(value || "").trim().toLowerCase();
-
-  if (!v || v === "-" || v === "none" || v === "null") return "Not Checked In";
+  // Distinguish omitted/unrecognized API data from a known empty status.
+  if (value === undefined || (value !== null && typeof value !== "string")) return "Status Unknown";
+  const raw = String(value ?? "").trim().toLowerCase();
+  if (!raw || raw === "-" || raw === "none" || raw === "null") return "Not Checked In";
+  const v = raw.replace(/[_-]+/g, " ").replace(/\s+/g, " ").trim();
+  if (v === "not checked in") return "Not Checked In";
   if (v === "in" || v === "checked in") return "Checked In";
   if (v === "out" || v === "checked out") return "Checked Out";
-
-  return "Not Checked In";
+  return "Status Unknown";
 }
 
 function extractPatronName(b) {
@@ -259,7 +191,7 @@ function cloneReservation(bk) {
     account: bk.account || "",
     fromDate: bk.fromDate,
     toDate: bk.toDate,
-    checkInStatus: bk.checkInStatus || "Not Checked In",
+    checkInStatus: bk.checkInStatus || "Status Unknown",
     status: bk.status || "",
     bookId: bk.bookId || "",
     numericId: bk.numericId || "",
@@ -268,7 +200,9 @@ function cloneReservation(bk) {
   };
 }
 
-async function getLibCalToken() {
+const LIBCAL_TIMEOUT_MS = 12000;
+
+async function getLibCalToken(signal) {
   const { CLIENT_ID_PHYSICAL, CLIENT_SECRET_PHYSICAL } = process.env;
 
   if (!CLIENT_ID_PHYSICAL || !CLIENT_SECRET_PHYSICAL) {
@@ -286,14 +220,16 @@ async function getLibCalToken() {
     method: "POST",
     headers: { "Content-Type": "application/x-www-form-urlencoded" },
     body: body.toString(),
+    timeout: LIBCAL_TIMEOUT_MS,
+    signal,
   });
 
   if (!resp.ok) {
-    const t = await resp.text();
-    throw new Error(`Token error: ${resp.status} ${resp.statusText} - ${t}`);
+    throw Object.assign(new Error(`Token error: HTTP ${resp.status}`), { httpStatus: resp.status });
   }
 
   const data = await resp.json();
+  if (!data.access_token) throw new Error("LibCal returned no access token");
   return data.access_token;
 }
 
@@ -313,6 +249,7 @@ async function libCalPost(endpoint, params = {}) {
       Authorization: `Bearer ${token}`,
       Accept: "application/json",
     },
+    timeout: LIBCAL_TIMEOUT_MS,
   });
 
   const text = await resp.text();
@@ -325,39 +262,159 @@ async function libCalPost(endpoint, params = {}) {
   }
 
   if (!resp.ok) {
-    throw new Error(
+    const error = new Error(
       `${resp.status} ${resp.statusText} - ${
         typeof data === "string" ? data : JSON.stringify(data)
       }`
     );
+    error.httpStatus = resp.status;
+    throw error;
   }
 
   return data;
 }
 
-async function getBookingsUpdates({ lid, sinceIso }) {
-  const token = await getLibCalToken();
+// Each refresh performs a fresh, sequential read, as in the November 21 branch.
+// No booking snapshots, action overrides, shared pending reads or token cache.
+function libCalReadHeaders(token) {
+  return { Authorization: `Bearer ${token}`, Accept: "application/json",
+    "Cache-Control": "no-cache, no-store", Pragma: "no-cache" };
+}
 
-  const params = new URLSearchParams({
-    date: sinceIso,
-    lid: String(lid),
-  });
-
-  const url = `https://greenburghlibrary.libcal.com/1.1/space/bookings/updates?${params.toString()}`;
-  const resp = await fetch(url, {
-    headers: {
-      Authorization: `Bearer ${token}`,
-      Accept: "application/json",
-    },
-  });
-
-  if (!resp.ok) {
-    const t = await resp.text();
-    throw new Error(`Booking updates error: ${resp.status} ${resp.statusText} - ${t}`);
+async function readLibCalRows(url, token, label, signal) {
+  const response = await fetch(url, { headers: libCalReadHeaders(token), timeout: LIBCAL_TIMEOUT_MS, signal });
+  if (!response.ok) throw Object.assign(new Error(`${label}: HTTP ${response.status}`), { httpStatus: response.status });
+  const rows = await response.json();
+  if (!Array.isArray(rows) || rows.some(row => !row || typeof row !== "object" || Array.isArray(row))) {
+    throw new Error(`Unexpected ${label} response`);
   }
+  return rows;
+}
 
-  const data = await resp.json();
-  return Array.isArray(data) ? data : [];
+async function fetchPodItems(lid, cid, token, signal) {
+  const items = [];
+  for (let pageIndex = 0; pageIndex <= 20; pageIndex++) {
+    const params = new URLSearchParams({ category_id: String(cid), visibility: "admin_only",
+      page_size: "100", page_index: String(pageIndex) });
+    const rows = await readLibCalRows(`https://greenburghlibrary.libcal.com/1.1/space/items/${lid}?${params}`, token, "Items", signal);
+    if (rows.some(row => row.id == null || !String(row.id).trim())) throw new Error("Invalid item ID in LibCal response");
+    items.push(...rows);
+    if (rows.length < 100) return items;
+  }
+  throw new Error("Items pagination limit reached");
+}
+
+async function fetchBookings({ lid, cid, startDate, rangeDays }, token, signal) {
+  const bookings = [];
+  for (let page = 1; page <= 20; page++) {
+    const params = new URLSearchParams({ lid: String(lid), cid: String(cid), date: toYMD(startDate),
+      days: String(rangeDays - 1), limit: "500", page: String(page), include_cancel: "0",
+      include_denied: "0", include_tentative: "0", include_remote: "0", check_in_status: "1", form_answers: "1" });
+    const rows = await readLibCalRows(`https://greenburghlibrary.libcal.com/1.1/space/bookings?${params}`, token, "Bookings", signal);
+    bookings.push(...rows);
+    if (rows.length < 500) return bookings;
+  }
+  throw new Error("Bookings pagination limit reached");
+}
+
+function inReservationRange(b, scope, itemIds) {
+  if (!b || !itemIds.has(String(b.eid))) return false;
+  const start = parseIsoSafe(b.fromDate);
+  const end = parseIsoSafe(b.toDate);
+  if (!start || !end || end <= start) return false;
+  return getLibraryDateKey(start) <= scope.endKey &&
+    getLibraryDateKey(new Date(end.getTime() - 1)) >= scope.startKey;
+}
+
+async function getBookingsUpdates(lid, token, signal) {
+  const sinceIso = new Date(Date.now() - 24 * 60 * 60 * 1000 + 60 * 1000).toISOString();
+  const params = new URLSearchParams({ date: sinceIso, lid: String(lid) });
+  return readLibCalRows(`https://greenburghlibrary.libcal.com/1.1/space/bookings/updates?${params}`, token, "Booking updates", signal);
+}
+
+function overlayBookingStatuses(bookings, updates, itemIds) {
+  const counts = new Map();
+  const byId = new Map();
+  for (const b of bookings) {
+    if (!b.bookId) continue;
+    const id = String(b.bookId);
+    counts.set(id, (counts.get(id) || 0) + 1);
+  }
+  for (const u of updates) {
+    if (!u.bookId || !counts.has(String(u.bookId))) continue;
+    const id = String(u.bookId);
+    if (!byId.has(id)) byId.set(id, []);
+    byId.get(id).push(u);
+  }
+  const stats = { statusChanges: 0, checkInChanges: 0, cancellationsApplied: 0,
+    ambiguousMatches: 0, conflictingUpdates: 0, ignoredBlankUpdates: 0 };
+  const result = bookings.map(b => {
+    if (!b.bookId || !itemIds.has(String(b.eid))) return b;
+    const id = String(b.bookId);
+    const rows = (byId.get(id) || []).filter(u => {
+      if (u.eid != null && String(u.eid).trim()) return String(u.eid) === String(b.eid);
+      if (counts.get(id) === 1) return true;
+      stats.ambiguousMatches++;
+      return false;
+    });
+    // Match original response-order overlay. No verified update timestamp or
+    // order contract is available; never rank lifecycle states artificially.
+    // Apply the last usable value of each field, without blank/null overwrites.
+    let status = b.status;
+    let check = b.check_in_status;
+    const seenStatus = new Set(), seenCheck = new Set();
+    for (const u of rows) {
+      if (typeof u.status === "string" && u.status.trim() && !/^(?:-|none|null)$/i.test(u.status.trim())) {
+        status = u.status.trim();
+        seenStatus.add(status.toLowerCase());
+      } else if (Object.hasOwn(u, "status")) stats.ignoredBlankUpdates++;
+      if (typeof u.check_in_status === "string" && u.check_in_status.trim() && !/^(?:-|none|null)$/i.test(u.check_in_status.trim()) && normalizeCheckInStatus(u.check_in_status) !== "Status Unknown") {
+        check = u.check_in_status;
+        seenCheck.add(normalizeCheckInStatus(check));
+      } else if (Object.hasOwn(u, "check_in_status")) stats.ignoredBlankUpdates++;
+    }
+    if (seenStatus.size > 1 || seenCheck.size > 1) stats.conflictingUpdates++;
+    if (String(status || "").toLowerCase() !== String(b.status || "").toLowerCase()) {
+      stats.statusChanges++;
+      if (/^cancel(?:l)?ed$/i.test(String(status))) stats.cancellationsApplied++;
+    }
+    if (normalizeCheckInStatus(check) !== normalizeCheckInStatus(b.check_in_status)) stats.checkInChanges++;
+    return { ...b, status, check_in_status: check };
+  });
+  return { bookings: result, stats };
+}
+
+async function readFreshReservations(scope, source) {
+  const started = Date.now();
+  const timings = { source };
+  // Bound the entire sequential read, including pagination, below the browser timeout.
+  const controller = new AbortController();
+  const deadline = setTimeout(() => controller.abort(), 65_000);
+  let stage = "token";
+  async function timed(name, fn) {
+    stage = name;
+    const start = Date.now();
+    try { return await fn(); } finally { timings[`${name}Ms`] = Date.now() - start; }
+  }
+  try {
+    const token = await timed("token", () => getLibCalToken(controller.signal));
+    const items = await timed("items", () => fetchPodItems(scope.lid, scope.cid, token, controller.signal));
+    const bookings = await timed("bookings", () => fetchBookings(scope, token, controller.signal));
+    const updateToken = await timed("updatesToken", () => getLibCalToken(controller.signal));
+    const updates = await timed("updates", () => getBookingsUpdates(scope.lid, updateToken, controller.signal));
+    const processingStart = Date.now();
+    const merged = overlayBookingStatuses(bookings, updates, new Set(items.map(it => String(it.id))));
+    timings.processingMs = Date.now() - processingStart;
+    return { items, bookings: merged.bookings, completedAt: Date.now() };
+  } catch (error) {
+    // Do not publish an incomplete refresh. The browser keeps its last good
+    // table, so an updates outage cannot resurrect a known cancellation.
+    console.warn("LIBCAL REFRESH FAILED", { ...timings, stage, totalMs: Date.now() - started,
+      httpStatus: error.httpStatus || null, timedOut: controller.signal.aborted || error.type === "request-timeout" || error.type === "body-timeout" });
+    throw new Error(`LibCal ${stage} request failed; retry shortly.`);
+  } finally {
+    clearTimeout(deadline);
+  }
 }
 
 /* ============================
@@ -391,8 +448,8 @@ app.get("/api/pods-status", async (req, res) => {
     }
 
     const today = new Date();
-    const defaultStart = toYMD(today);
-    const defaultEnd = toYMD(today);
+    const defaultStart = getLibraryDateKey(today);
+    const defaultEnd = defaultStart;
 
     const startRaw = req.query.start || defaultStart;
     const endRaw = req.query.end || defaultEnd;
@@ -414,104 +471,19 @@ app.get("/api/pods-status", async (req, res) => {
       });
     }
 
-    const token = await getLibCalToken();
-    const headers = { Authorization: `Bearer ${token}` };
-
-    const items = [];
-    let pageIndex = 0;
-
-    while (true) {
-      const itemsParams = new URLSearchParams({
-        category_id: String(cid),
-        visibility: "admin_only",
-        page_size: "100",
-        page_index: String(pageIndex),
-      });
-
-      const itemsUrl = `https://greenburghlibrary.libcal.com/1.1/space/items/${lid}?${itemsParams.toString()}`;
-      const itemsResp = await fetch(itemsUrl, { headers });
-
-      if (!itemsResp.ok) {
-        const t = await itemsResp.text();
-        throw new Error(`Items error: ${itemsResp.status} ${itemsResp.statusText} - ${t}`);
-      }
-
-      const chunk = await itemsResp.json();
-      if (Array.isArray(chunk)) items.push(...chunk);
-
-      if (!Array.isArray(chunk) || chunk.length < 100) break;
-      pageIndex++;
-      if (pageIndex > 20) break;
-    }
-
-    const bookings = [];
-    let page = 1;
-
-    while (true) {
-      const bookParams = new URLSearchParams({
-        lid: String(lid),
-        cid: String(cid),
-        date: toYMD(startDate),
-        days: String(rangeDays - 1),
-        limit: "500",
-        page: String(page),
-        include_cancel: "0",
-        include_denied: "0",
-        include_tentative: "0",
-        include_remote: "0",
-        check_in_status: "1",
-        form_answers: "1",
-      });
-
-      const bookingsUrl = `https://greenburghlibrary.libcal.com/1.1/space/bookings?${bookParams.toString()}`;
-      const bookingsResp = await fetch(bookingsUrl, { headers });
-
-      if (!bookingsResp.ok) {
-        const t = await bookingsResp.text();
-        throw new Error(`Bookings error: ${bookingsResp.status} ${bookingsResp.statusText} - ${t}`);
-      }
-
-      const chunk = await bookingsResp.json();
-      if (Array.isArray(chunk)) bookings.push(...chunk);
-
-      if (!Array.isArray(chunk) || chunk.length < 500) break;
-      page++;
-      if (page > 20) break;
-    }
-
-    // Overlay freshest check-in/out states from the updates endpoint
-    try {
-      const sinceIso = new Date(Date.now() - 24 * 60 * 60 * 1000 + 60 * 1000).toISOString();
-      const updates = await getBookingsUpdates({ lid, sinceIso });
-      const updatesByBookId = new Map();
-
-      for (const u of updates) {
-        if (!u || !u.bookId) continue;
-        updatesByBookId.set(String(u.bookId), u);
-      }
-
-      for (const b of bookings) {
-        const match = updatesByBookId.get(String(b.bookId || ""));
-        if (!match) continue;
-
-        if (match.check_in_status !== undefined) {
-          b.check_in_status = match.check_in_status;
-        }
-        if (match.status !== undefined) {
-          b.status = match.status;
-        }
-      }
-    } catch (updatesError) {
-      console.warn("Booking updates overlay failed:", updatesError.message);
-    }
+    const scope = { lid, cid, startDate, rangeDays, startKey: toYMD(startDate), endKey: toYMD(endDate) };
+    const source = ["manual", "automatic", "action", "initial"].includes(req.query.source) ? req.query.source : "unspecified";
+    const fresh = await readFreshReservations(scope, source);
+    const { items, bookings } = fresh;
 
     const now = new Date();
-    const todayYmd = toYMD(now);
+    const todayYmd = getLibraryDateKey(now);
 
     const byEid = new Map();
+    const itemIds = new Set(items.map(it => String(it.id)));
 
     for (const b of bookings) {
-      if (!b) continue;
+      if (!inReservationRange(b, scope, itemIds)) continue;
       if (String(b.status || "").toLowerCase() !== "confirmed") continue;
 
       const eid = b.eid != null ? Number(b.eid) : null;
@@ -568,16 +540,21 @@ app.get("/api/pods-status", async (req, res) => {
             active = bk;
           }
 
-          if (!next && startMs > nowMs) {
-            next = bk;
-          }
-
           if (endedOrFormer && isSameLocalDay(bk.end, todayYmd)) {
             if (!last || endMs > last.end.getTime()) {
               last = bk;
             }
           }
         }
+
+        // A checked-in reservation can begin a little early. Promote it only
+        // when there is no current non-checked-out reservation, and only today.
+        if (!active) {
+          active = list.find(bk => bk.checkInStatus === "Checked In" &&
+            bk.start > now && bk.end > now && isSameLocalDay(bk.start, todayYmd)) || null;
+        }
+        next = list.find(bk => bk !== active && bk.start > now &&
+          bk.checkInStatus !== "Checked Out") || null;
 
         return {
           eid,
@@ -592,13 +569,13 @@ app.get("/api/pods-status", async (req, res) => {
 
     res.json({
       range: { start: toYMD(startDate), end: toYMD(endDate), days: rangeDays },
-      now: now.toISOString(),
+      now: new Date(fresh.completedAt).toISOString(),
       count: results.length,
       results,
     });
   } catch (e) {
-    console.error(e);
-    res.status(500).json({
+    console.error("PODS STATUS FAILED");
+    res.status(503).json({
       error: "Failed to build pods status",
       detail: String(e.message || e),
     });
@@ -609,6 +586,7 @@ app.get("/api/pods-status", async (req, res) => {
    API: reservation actions
 ============================ */
 app.post("/api/reservation-action", async (req, res) => {
+  let actionDetails = null;
   try {
     const action = String(req.body.action || "").trim().toLowerCase();
     const bookId = String(req.body.bookId || "").trim();
@@ -631,28 +609,51 @@ app.post("/api/reservation-action", async (req, res) => {
 
     const endpoint = action === "checkin" ? "/space/checkin" : "/space/checkout";
 
-    console.log("RESERVATION ACTION", {
+    // Audit reservation actions with patron names, but never record check-in codes.
+    // Staff attribution comes from the authenticated session, not the request body.
+    actionDetails = {
       action,
       bookId,
-      checkInCode,
-      patron,
+      patronName: patron.slice(0, 150),
       podName,
       timeRange,
-    });
+      performedBy: req.session?.user?.email || "unknown",
+    };
 
-    const result = await libCalPost(endpoint, {
-      id: bookId,
-      code: checkInCode,
+    let result;
+    let alreadyCompleted = false;
+    try {
+      result = await libCalPost(endpoint, { id: bookId, code: checkInCode });
+    } catch (error) {
+      // Only the explicit LibCal 400 already-in/out response is a confirmed
+      // state, not a successful new action. Other failures remain failures.
+      const expected = action === "checkin" ? /\bthis booking has already been checked in\b/i
+        : /\bthis booking has already been checked out\b/i;
+      if (error.httpStatus !== 400 || !expected.test(error.message)) throw error;
+      alreadyCompleted = true;
+      result = null;
+    }
+    console.log("RESERVATION ACTION", {
+      ...actionDetails,
+      outcome: alreadyCompleted ? "already completed" : "success",
+      completedAt: new Date().toISOString(),
     });
-
     res.json({
       ok: true,
       action,
-      message: `${action === "checkin" ? "Checked in" : "Checked out"} ${patron || "patron"}${podName ? ` (${podName})` : ""}${timeRange ? ` for ${timeRange}` : ""}.`,
+      alreadyCompleted,
+      message: alreadyCompleted
+        ? `LibCal confirms this reservation is already ${action === "checkin" ? "checked in" : "checked out"}. Status refreshed.`
+        : `${action === "checkin" ? "Checked in" : "Checked out"} ${patron || "patron"}${podName ? ` (${podName})` : ""}${timeRange ? ` for ${timeRange}` : ""}.`,
       result,
     });
   } catch (e) {
-    console.error("Reservation action error:", e);
+    console.error("Reservation action error", {
+      ...actionDetails,
+      actionFailed: true,
+      httpStatus: e.httpStatus || null,
+      completedAt: new Date().toISOString(),
+    });
     res.status(500).json({
       ok: false,
       error: "Reservation action failed.",
@@ -665,7 +666,7 @@ app.post("/api/reservation-action", async (req, res) => {
 /* ============================
    API: manual pod overtime alert
 ============================ */
-app.post("/api/pod-alert", async (req, res) => {
+app.post("/api/pod-alert", (req, res) => {
   try {
     const eid = String(req.body.eid || "").trim();
     const podName = String(req.body.podName || "").trim();
@@ -688,38 +689,17 @@ app.post("/api/pod-alert", async (req, res) => {
 
     // Record every successfully created alert, even when staff trigger the
     // same pod repeatedly. The tablet queue itself still keeps only the latest.
-    const today = getLibraryDateKey(new Date(alert.createdAt));
-    pruneOldPodAlertHistory(today);
-    let history = podAlertHistory.get(eid);
-    if (!history) {
-      history = { date: today, alerts: [] };
-      podAlertHistory.set(eid, history);
-    }
-    history.alerts.push({ id: alert.id, createdAt: alert.createdAt });
+    recordPodAlertSent(eid, alert.id, alert.createdAt, "chime");
 
     // Staff identity comes from the verified Google Workspace session.
     // Log it privately in Render; do not add it to the public tablet alert.
     const sentBy = req.session?.user?.email || "unknown";
     console.log("POD OVERTIME ALERT", { ...alert, sentBy });
 
-    // Tablet delivery is already queued before this storage call.
-    // A temporary Sheets outage must not stop the chime itself.
-    let historySaved = false;
-    try {
-      historySaved = await saveChimeToSheet(alert, sentBy);
-    } catch (error) {
-      console.error("POD CHIME HISTORY SAVE FAILED", {
-        eid,
-        id: alert.id,
-        error: error.name || "Error",
-      });
-    }
-
     res.set("Cache-Control", "no-store");
     res.json({
       ok: true,
       alert,
-      historySaved,
     });
   } catch (e) {
     console.error("Pod overtime alert error:", e);
@@ -734,22 +714,13 @@ app.post("/api/pod-alert", async (req, res) => {
 // Staff-only, read-only counts and timestamps for the current library day.
 // This route deliberately does not match the unauthenticated tablet polling
 // exception in staff-auth.js, so it still requires a staff Google login.
-app.get("/api/pod-alert-history", async (req, res) => {
+app.get("/api/pod-alert-history", (req, res) => {
   const today = getLibraryDateKey();
   pruneOldPodAlertHistory(today);
-  let rows = [];
-  let historySource = "google-sheets";
-  try {
-    rows = await getChimesFromSheet(today);
-  } catch (error) {
-    historySource = "memory-fallback";
-    console.error("POD CHIME HISTORY LOAD FAILED", error.name || "Error");
-  }
-
   res.set("Cache-Control", "no-store");
   res.json({
-    ...buildChimeHistoryResponse(today, rows),
-    historySource,
+    ...buildPodAlertHistoryResponse(today),
+    historySource: "memory",
   });
 });
 
@@ -773,6 +744,7 @@ app.get("/api/pod-alert/:eid", (req, res) => {
     return res.json({
       ok: true,
       alert: null,
+      message: podMessages.publicMessage(eid, req.get("Origin")),
     });
   }
 
@@ -785,12 +757,14 @@ app.get("/api/pod-alert/:eid", (req, res) => {
     return res.json({
       ok: true,
       alert: null,
+      message: podMessages.publicMessage(eid, req.get("Origin")),
     });
   }
 
   res.json({
     ok: true,
     alert,
+    message: podMessages.publicMessage(eid, req.get("Origin")),
   });
 });
 
