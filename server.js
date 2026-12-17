@@ -20,7 +20,9 @@ app.use(express.json());
 
 // Tablet messaging: only the token-bound receipt route is public.
 // Message sending and status use the existing Google staff authentication.
-const podMessages = require("./pod-messages")();
+const podMessages = require("./pod-messages")({
+  onMessageSent: ({ eid, id, sentAt }) => recordPodAlertSent(eid, id, sentAt, "message"),
+});
 podMessages.registerTabletReceipt(app);
 
 // Google Workspace authentication
@@ -38,7 +40,7 @@ const podAlerts = new Map();
 let podAlertSequence = 0;
 const POD_ALERT_TTL_MS = 60 * 1000;
 
-// Today's sent-alert history is shared by all staff dashboards connected to
+// Today's sent chime/message history is shared by all staff dashboards connected to
 // this Render process. It is distinct from the 60-second tablet alert queue.
 // In-memory records reset if Render restarts or redeploys the service.
 const podAlertHistory = new Map();
@@ -60,14 +62,33 @@ function pruneOldPodAlertHistory(today) {
   }
 }
 
+// Record only successful queues, not delivery receipts, retries, or acknowledgments.
+function recordPodAlertSent(eid, id, createdAt, type) {
+  const today = getLibraryDateKey(new Date(createdAt));
+  pruneOldPodAlertHistory(today);
+  let history = podAlertHistory.get(eid);
+  if (!history) {
+    history = { date: today, alerts: [] };
+    podAlertHistory.set(eid, history);
+  }
+  history.alerts.push({ id, createdAt, type });
+}
+
 // Return only the current Render process's daily history. No external I/O.
-function buildChimeHistoryResponse(today) {
+// Keep the existing count and sentAt properties; add counts and typed entries.
+function buildPodAlertHistoryResponse(today) {
   const pods = {};
   for (const [eid, record] of podAlertHistory.entries()) {
     if (record.date !== today) continue;
-    const times = record.alerts.map((item) => item.createdAt)
-      .sort((a, b) => Date.parse(b) - Date.parse(a));
-    pods[eid] = { count: times.length, sentAt: times };
+    const entries = record.alerts.map(({ createdAt, type }) => ({
+      sentAt: createdAt, type,
+    })).sort((a, b) => Date.parse(b.sentAt) - Date.parse(a.sentAt));
+    const chimeCount = entries.filter((entry) => entry.type === "chime").length;
+    const messageCount = entries.filter((entry) => entry.type === "message").length;
+    pods[eid] = {
+      count: entries.length, chimeCount, messageCount,
+      sentAt: entries.map((entry) => entry.sentAt), entries,
+    };
   }
   return { ok: true, date: today, timeZone: LIBRARY_TIME_ZONE, pods };
 }
@@ -668,14 +689,7 @@ app.post("/api/pod-alert", (req, res) => {
 
     // Record every successfully created alert, even when staff trigger the
     // same pod repeatedly. The tablet queue itself still keeps only the latest.
-    const today = getLibraryDateKey(new Date(alert.createdAt));
-    pruneOldPodAlertHistory(today);
-    let history = podAlertHistory.get(eid);
-    if (!history) {
-      history = { date: today, alerts: [] };
-      podAlertHistory.set(eid, history);
-    }
-    history.alerts.push({ id: alert.id, createdAt: alert.createdAt });
+    recordPodAlertSent(eid, alert.id, alert.createdAt, "chime");
 
     // Staff identity comes from the verified Google Workspace session.
     // Log it privately in Render; do not add it to the public tablet alert.
@@ -705,7 +719,7 @@ app.get("/api/pod-alert-history", (req, res) => {
   pruneOldPodAlertHistory(today);
   res.set("Cache-Control", "no-store");
   res.json({
-    ...buildChimeHistoryResponse(today),
+    ...buildPodAlertHistoryResponse(today),
     historySource: "memory",
   });
 });
