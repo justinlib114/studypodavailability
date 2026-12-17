@@ -186,6 +186,9 @@
         });
         const data = await response.json();
         if (!response.ok || !data.ok) throw new Error(data.error || "Could not send message.");
+        // Update the daily chime/message counter immediately after a successful
+        // queue, using the same existing in-memory history endpoint.
+        if (typeof refreshPodAlertHistory === "function") void refreshPodAlertHistory(true);
         render(data);
         feedback.textContent = "Message queued. Watch the status below for display and acknowledgment.";
       } catch (error) {
