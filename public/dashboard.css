@@ -137,6 +137,56 @@ button:disabled {
   border-radius: 999px;
 }
 
+/* Checkout overdue — independent of reservation availability. */
+.checkout-overdue[hidden] {
+  display: none !important;
+}
+
+.checkout-overdue {
+  display: block;
+  margin-top: 8px;
+  padding: 8px 10px;
+  border: 1px solid;
+  border-left-width: 4px;
+  border-radius: 6px;
+  line-height: 1.35;
+}
+
+.checkout-overdue--warning {
+  background: #fff4d2;
+  color: #704400;
+  border-color: #af7208;
+}
+
+.checkout-overdue--late {
+  background: #fdecec;
+  color: #981326;
+  border-color: #b00020;
+}
+
+.checkout-overdue--urgent {
+  background: #8c1021;
+  color: #ffffff;
+  border-color: #610a17;
+}
+
+.checkout-overdue-title,
+.checkout-overdue-elapsed {
+  display: block;
+}
+
+.checkout-overdue-title {
+  font-weight: 700;
+  font-size: 13px;
+}
+
+.checkout-overdue-elapsed {
+  margin-top: 2px;
+  font-size: 14px;
+  font-weight: 700;
+  font-variant-numeric: tabular-nums;
+}
+
 .action-buttons {
   display: flex;
   gap: 8px;

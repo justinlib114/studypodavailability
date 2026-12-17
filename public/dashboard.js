@@ -75,6 +75,58 @@ function minutesUntil(isoEnd) {
   return Math.ceil((end - now) / 60000);
 }
 
+// Checkout overdue is a display-only warning based on the latest
+// confirmed reservation state. It does not establish actual occupancy.
+const checkoutLibraryDate = new Intl.DateTimeFormat("en-US", {
+  timeZone: "America/New_York", year: "numeric", month: "2-digit", day: "2-digit",
+});
+
+function getCheckoutOverdueState(endIso, nowMs = Date.now()) {
+  const endMs = Date.parse(endIso || "");
+  if (!Number.isFinite(endMs) || !Number.isFinite(nowMs) || nowMs < endMs) return null;
+
+  // Today's live operations only. Do not count old reservations as overdue
+  // indefinitely when the dashboard is left open overnight.
+  if (checkoutLibraryDate.format(endMs) !== checkoutLibraryDate.format(nowMs)) return null;
+
+  const minutes = Math.floor((nowMs - endMs) / 60000);
+  const severity = minutes >= 10 ? "urgent" : minutes >= 5 ? "late" : "warning";
+  const elapsed = minutes === 0 ? "Less than 1 minute overdue"
+    : minutes === 1 ? "1 minute overdue" : `${minutes} minutes overdue`;
+  return { severity, elapsed };
+}
+
+function renderCheckoutOverdueIndicator(reservation) {
+  if (!reservation || normalizeStatus(reservation.checkInStatus) !== "checked_in" ||
+      String(reservation.status || "").trim().toLowerCase() !== "confirmed" ||
+      !Number.isFinite(Date.parse(reservation.toDate || ""))) return "";
+
+  // Render hidden initially; the existing renderCountdown() runs immediately
+  // after the table is built and every 30 seconds thereafter.
+  return `
+    <div class="checkout-overdue" data-checkout-overdue-end="${escapeHtml(reservation.toDate)}"
+         title="Based on the last retrieved LibCal check-in status; does not confirm physical occupancy." hidden>
+      <span class="checkout-overdue-title">Checkout overdue</span>
+      <span class="checkout-overdue-elapsed"></span>
+    </div>
+  `;
+}
+
+function updateCheckoutOverdueIndicators(nowMs = Date.now()) {
+  document.querySelectorAll("[data-checkout-overdue-end]").forEach((el) => {
+    const state = getCheckoutOverdueState(el.getAttribute("data-checkout-overdue-end"), nowMs);
+    if (!state) {
+      el.hidden = true;
+      return;
+    }
+    const elapsed = el.querySelector(".checkout-overdue-elapsed");
+    if (elapsed && elapsed.textContent !== state.elapsed) elapsed.textContent = state.elapsed;
+    const className = `checkout-overdue checkout-overdue--${state.severity}`;
+    if (el.className !== className) el.className = className;
+    el.hidden = false;
+  });
+}
+
 function renderCountdown() {
   document.querySelectorAll("[data-endtime]").forEach((el) => {
     const endIso = el.getAttribute("data-endtime");
@@ -91,6 +143,8 @@ function renderCountdown() {
       el.className = "reserved";
     }
   });
+
+  updateCheckoutOverdueIndicators();
 }
 
 function normalizeStatus(status) {
@@ -202,6 +256,7 @@ function renderCurrentReservation(active, podName) {
     <div class="check-status ${renderCheckStatusClass(active)}">
       ${escapeHtml(renderCheckStatusText(active))}
     </div>
+    ${renderCheckoutOverdueIndicator(active)}
     ${actionButtons(active, podName, "Current Reservation")}
     ${incidentLinkedButton(active, podName, "active")}
   `;
@@ -240,6 +295,7 @@ function renderLastReservation(last, podName) {
     <div class="check-status ${checkClass}">
       ${escapeHtml(checkText)}
     </div>
+    ${renderCheckoutOverdueIndicator(last)}
     ${actionButtons(last, podName, "Last Reservation")}
     ${incidentLinkedButton(last, podName, "last")}
   `;
