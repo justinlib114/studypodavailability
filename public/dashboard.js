@@ -512,7 +512,7 @@ function wireActionButtons() {
 }
 
 
-// Update the compact history under every pod's chime button.
+// Update the compact chime/message history under each pod.
 // The server is the source of truth, so multiple staff computers see the
 // same counts after refreshing. This does not affect the tablet polling API.
 function formatChimeSentTime(iso) {
@@ -527,26 +527,32 @@ function formatChimeSentTime(iso) {
   }).format(date);
 }
 
-// Repaint the chime summaries immediately from the last successful read.
+// Repaint the sent-history summaries immediately from the last successful read.
 // This keeps their counts visible when reservations update more frequently.
 function renderPodAlertHistory(data) {
   document.querySelectorAll(".pod-alert-history").forEach((details) => {
     const eid = details.dataset.eid;
-    const entries = data.pods?.[eid]?.sentAt || [];
-    const count = data.pods?.[eid]?.count || 0;
+    const podHistory = data.pods?.[eid];
+    // Accept the legacy chime-only response during a staged deployment.
+    const entries = podHistory?.entries || (podHistory?.sentAt || [])
+      .map((sentAt) => ({ sentAt, type: "chime" }));
+    const chimes = podHistory?.chimeCount ?? entries.filter((item) => item.type === "chime").length;
+    const messages = podHistory?.messageCount ?? entries.filter((item) => item.type === "message").length;
+    const count = chimes + messages;
     const summary = details.querySelector("summary");
     const list = details.querySelector(".pod-alert-history-list");
-    summary.textContent = `Sent today: ${count}`;
+    summary.textContent = `Sent today: ${count} (${chimes} chime${chimes === 1 ? "" : "s"}, ${messages} message${messages === 1 ? "" : "s"})`;
     list.replaceChildren();
 
     if (entries.length === 0) {
       const item = document.createElement("li");
-      item.textContent = "No overtime chimes sent today.";
+      item.textContent = "No chimes or messages sent today.";
       list.appendChild(item);
     } else {
-      entries.forEach((sentAt) => {
+      entries.forEach(({ type, sentAt }) => {
         const item = document.createElement("li");
-        item.textContent = `Sent at ${formatChimeSentTime(sentAt)}`;
+        const label = type === "message" ? "Tablet message" : "Overtime chime";
+        item.textContent = `${label} — ${formatChimeSentTime(sentAt)}`;
         list.appendChild(item);
       });
     }
@@ -555,15 +561,20 @@ function renderPodAlertHistory(data) {
 
 async function refreshPodAlertHistory(force = false) {
   // A history snapshot from yesterday must not appear in today's dashboard.
-  if (cachedChimeHistory && cachedChimeHistory.date !== ymdToday()) {
+  // Use library time, even on a staff computer in another timezone.
+  const dateParts = Object.fromEntries(new Intl.DateTimeFormat("en-US", {
+    timeZone: "America/New_York", year: "numeric", month: "2-digit", day: "2-digit",
+  }).formatToParts(new Date()).map(({ type, value }) => [type, value]));
+  const libraryToday = `${dateParts.year}-${dateParts.month}-${dateParts.day}`;
+  if (cachedChimeHistory && cachedChimeHistory.date !== libraryToday) {
     cachedChimeHistory = null;
   }
 
   if (cachedChimeHistory) renderPodAlertHistory(cachedChimeHistory);
 
   // The history endpoint now reads Render memory only. Refresh with each
-  // reservation update and immediately after a chime is sent.
-  // If a read started before a chime was sent, force a fresh read afterward.
+  // reservation update and immediately after a chime or message is sent.
+  // If a read started before a send completed, force a fresh read afterward.
   while (chimeHistoryInFlight) {
     if (!force) return chimeHistoryInFlight;
     await chimeHistoryInFlight;
@@ -582,7 +593,7 @@ async function refreshPodAlertHistory(force = false) {
       renderPodAlertHistory(data);
     } catch (error) {
       // A history request error must not affect LibCal reservations.
-      console.warn("Overtime chime history unavailable:", error.message);
+      console.warn("Pod send history unavailable:", error.message);
       if (!cachedChimeHistory) {
         document.querySelectorAll(".pod-alert-history summary").forEach((summary) => {
           summary.textContent = "History unavailable";
@@ -779,7 +790,7 @@ async function loadData(force = false, source = force ? "manual" : "automatic") 
               class="pod-alert-history"
               data-eid="${escapeHtml(p.eid || "")}" 
               ${expandedHistories.has(String(p.eid)) ? "open" : ""}>
-              <summary title="Counts reset at midnight New York time or when the server restarts.">Sent today: …</summary>
+              <summary title="Counts include queued sends, not acknowledgments. Reset at midnight New York time or when the server restarts.">Sent today: …</summary>
               <ol class="pod-alert-history-list">
                 <li>Loading history…</li>
               </ol>
@@ -795,7 +806,7 @@ async function loadData(force = false, source = force ? "manual" : "automatic") 
     renderCountdown();
 
     // Refresh the lightweight in-memory history independently of bookings.
-    // Chime errors are handled inside this function.
+    // Send-history errors are handled inside this function.
     void refreshPodAlertHistory();
 
     countdownTimer = setInterval(renderCountdown, 30000);
