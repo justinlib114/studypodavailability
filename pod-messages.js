@@ -15,6 +15,7 @@ const MAX_TEXT = 350;
 module.exports = function createPodMessages({
   now = Date.now,
   log = (event, details) => console.log(event, details),
+  onMessageSent = () => {},
 } = {}) {
   const records = new Map();
   const iso = (ms) => new Date(ms).toISOString();
@@ -111,6 +112,9 @@ module.exports = function createPodMessages({
           receiptToken: randomBytes(32).toString("hex"), status: "queued",
         };
         records.set(eid, record);
+        // One history event per successfully queued destination (including All Pods).
+        // Pass timestamps and IDs only, never message content or receipt tokens.
+        onMessageSent({ eid, id: record.id, sentAt: record.sentAt });
         audit("queued", record, at);
         // One timer per active pod, not recurring polling. Also check
         // expiry on reads/receipts in case the event loop is delayed.
